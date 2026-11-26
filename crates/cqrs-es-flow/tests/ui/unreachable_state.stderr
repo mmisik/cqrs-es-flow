@@ -1,0 +1,5 @@
+error: state `B` is unreachable: it is not `#[start]` and no transition path from a start state leads to it
+  --> tests/ui/unreachable_state.rs:52:5
+   |
+52 |     B(B),
+   |     ^

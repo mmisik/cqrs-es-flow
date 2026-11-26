@@ -1,0 +1,28 @@
+[package]
+name = "checkout"
+description = "End-to-end example for cqrs-es-flow: a checkout workflow, a projection and a deadline on Postgres"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cqrs-es-flow = { workspace = true, features = ["macros", "mem", "testing"] }
+postgres-es-flow.workspace = true
+cqrs-es.workspace = true
+postgres-es.workspace = true
+sqlx.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

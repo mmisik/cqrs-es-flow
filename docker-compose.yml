@@ -1,0 +1,18 @@
+# Local Postgres for integration tests. Pick a version with PG_VERSION (13 to 17).
+#   PG_VERSION=17 docker compose up -d
+#   export DATABASE_URL=postgres://flow:flow@localhost:5432/flow
+services:
+  postgres:
+    image: postgres:${PG_VERSION:-16}-alpine
+    environment:
+      POSTGRES_USER: flow
+      POSTGRES_PASSWORD: flow
+      POSTGRES_DB: flow
+    ports:
+      - "5432:5432"
+    command: ["postgres", "-c", "max_connections=200"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flow"]
+      interval: 2s
+      timeout: 2s
+      retries: 20

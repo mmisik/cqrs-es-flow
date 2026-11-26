@@ -1,0 +1,89 @@
+//! # postgres-es-flow
+//!
+//! Postgres backend for [cqrs-es-flow](https://docs.rs/cqrs-es-flow), next to stock
+//! [postgres-es](https://docs.rs/postgres-es) (no fork, no change to its tables).
+//!
+//! * An `AFTER INSERT` trigger on the postgres-es events table copies each event into
+//!   `flow_log` in the committing transaction ([`install_capture`]).
+//! * Readers take only rows from transactions older than the oldest running one
+//!   (`tx < pg_snapshot_xmin(pg_current_snapshot())`), ordered by `(tx, position)`, so a
+//!   late-committing transaction is never skipped. A lock-free peek polls for new rows;
+//!   `NOTIFY` is opt-in because it serializes commits cluster-wide.
+//! * Each subscription batch locks its `flow_checkpoints` row `FOR UPDATE`, so there is one
+//!   consumer per subscription and a stale one is fenced out. A per-aggregate ordering guard
+//!   parks the subscription instead of delivering out of order.
+//! * One due queue (`FOR UPDATE SKIP LOCKED`, database time) serves workflow steps, wait expiries
+//!   and deadline deliveries.
+//!
+//! `flow_log` is a second, permanent copy of every event payload and metadata: erase an
+//! aggregate's copy with [`forget_aggregate`]. See the README, "Retention and erasure".
+//!
+//! Requires PostgreSQL 13 or later. Do not combine with postgres-es 0.5's snapshot store under
+//! concurrent writers (see the README).
+//!
+//! # Getting started
+//!
+//! Run [`migrate`] (or apply [`MIGRATIONS`] with your own tool), then [`install_capture`] on the events table postgres-es writes to, then
+//! build a [`PgFlowStore`] and give it to `cqrs_es_flow::Worker::builder`. The README has the
+//! full program.
+//!
+//! The tables keep the older vocabulary on purpose (`flow_sagas`, a `saga` column, `flow.saga`
+//! metadata): the API says workflow, the stored data says saga, so existing databases need no
+//! migration.
+
+/// The crate README, compiled (not run) as doctests so its snippets cannot rot.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
+mod control;
+mod forget;
+pub mod install;
+mod log;
+mod queue;
+mod restore;
+mod schema;
+mod store;
+mod subscription;
+mod view;
+mod writes;
+
+#[cfg(test)]
+mod matcher_start_tests;
+#[cfg(test)]
+mod tests;
+
+pub use forget::forget_aggregate;
+pub use install::{CaptureOptions, install_capture};
+pub use restore::{RebaseReport, rebase_after_logical_restore, restored_from_another_cluster};
+pub use schema::{MIGRATE_LOCK_KEY, MIGRATIONS, Migration, migrate};
+pub use store::{PgFlowStore, PgFlowStoreOptions};
+pub use subscription::PgTx;
+pub use view::PgViewHandler;
+
+/// The batch read and the lock-free peek, for plan tests. Not public API.
+#[doc(hidden)]
+pub mod __sql {
+    /// The gap-safe batch read as executed (`$1` cursor tx as text, `$2` cursor position),
+    /// with the batch size inlined.
+    pub fn read_batch(limit: usize) -> String {
+        crate::log::read_batch_sql(limit)
+    }
+    /// The lock-free peek (`$1` cursor tx as text, `$2` cursor position).
+    pub const PEEK: &str = crate::log::PEEK_SQL;
+    /// The `latest_position` lookup (`$1` aggregate type, `$2` aggregate id).
+    pub fn latest_position() -> &'static str {
+        crate::subscription::LATEST_POSITION_SQL
+    }
+    /// The `write_position` lookup (`$1` aggregate type, `$2` aggregate id, `$3` write id).
+    pub fn write_position() -> &'static str {
+        crate::subscription::WRITE_POSITION_SQL
+    }
+}
+
+/// The migrations as a sqlx [`Migrator`](sqlx::migrate::Migrator), for `#[sqlx::test(migrator =
+/// ...)]` in this repository's tests. Not public API: it uses sqlx's own ledger
+/// (`_sqlx_migrations`) and cannot share a database with an application's sqlx migrations. Use
+/// [`migrate`] or [`MIGRATIONS`].
+#[doc(hidden)]
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");

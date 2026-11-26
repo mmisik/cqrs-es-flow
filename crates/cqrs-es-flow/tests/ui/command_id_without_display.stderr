@@ -1,0 +1,12 @@
+error[E0277]: the trait bound `NoDisplay: ToString` is not satisfied
+  --> tests/ui/command_id_without_display.rs:36:13
+   |
+36 |     Place { order_id: NoDisplay },
+   |             ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `std::fmt::Display` is not implemented for `NoDisplay`
+  --> tests/ui/command_id_without_display.rs:31:1
+   |
+31 | pub struct NoDisplay;
+   | ^^^^^^^^^^^^^^^^^^^^
+   = note: required for `NoDisplay` to implement `ToString`

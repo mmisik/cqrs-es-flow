@@ -1,0 +1,22 @@
+error: `#[wakes_on(..)]` on `A` needs `#[sleeps]`: the hint only makes a state that is entered with a timer (`Next::poll`, `sleep`, `until`) run sooner
+  --> tests/ui/wakes_on_without_sleeps.rs:51:5
+   |
+51 |     #[wakes_on(Payment: Captured, id = self.id.clone())]
+   |     ^
+
+error[E0277]: the trait bound `S: cqrs_es_flow::Workflow` is not satisfied
+  --> tests/ui/wakes_on_without_sleeps.rs:55:6
+   |
+55 | impl State<S> for A {
+   |      ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `cqrs_es_flow::Workflow` is not implemented for `S`
+  --> tests/ui/wakes_on_without_sleeps.rs:40:1
+   |
+40 | pub struct S;
+   | ^^^^^^^^^^^^
+note: required by a bound in `cqrs_es_flow::State`
+  --> src/workflow/state.rs
+   |
+   | pub trait State<S: Workflow>: Send + Sized + 'static {
+   |                    ^^^^^^^^ required by this bound in `State`

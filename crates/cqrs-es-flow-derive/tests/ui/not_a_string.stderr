@@ -1,0 +1,5 @@
+error: expected a string literal
+ --> tests/ui/not_a_string.rs:4:26
+  |
+4 | #[domain_event(version = 2)]
+  |                          ^

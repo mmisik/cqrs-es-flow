@@ -1,0 +1,5 @@
+error: missing `#[deadline(kind = "...")]`: a deadline needs a stable kind name
+  --> tests/ui/missing_deadline_kind.rs:49:12
+   |
+49 | pub struct Expiry {
+   |            ^^^^^^

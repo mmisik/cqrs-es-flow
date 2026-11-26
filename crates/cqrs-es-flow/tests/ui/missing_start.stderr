@@ -1,0 +1,5 @@
+error: workflow `Flow` has no start state: mark the entry state with `#[start]`
+  --> tests/ui/missing_start.rs:49:10
+   |
+49 | pub enum Flow {
+   |          ^^^^

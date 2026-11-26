@@ -1,0 +1,5 @@
+error[E0220]: associated type `Captrued` not found for `Self`
+  --> tests/ui/unknown_awaited_event.rs:52:34
+   |
+52 |     #[awaits(Payment: Captured | Captrued)]
+   |                                  ^^^^^^^^ associated type `Captrued` not found

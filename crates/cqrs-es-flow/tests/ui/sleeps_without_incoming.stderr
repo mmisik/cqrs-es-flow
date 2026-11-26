@@ -1,0 +1,5 @@
+error: `#[sleeps]` on `A`, but no state transitions to it, so it is never entered with a timer
+  --> tests/ui/sleeps_without_incoming.rs:51:5
+   |
+51 |     #[sleeps]
+   |     ^

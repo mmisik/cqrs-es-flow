@@ -1,0 +1,16 @@
+error[E0271]: type mismatch resolving `<Payment as Aggregate>::Command == OrderCommand`
+  --> tests/ui/command_wrong_aggregate.rs:47:23
+   |
+47 | #[command(aggregate = Payment, id = order_id)]
+   |                       ^^^^^^^ type mismatch resolving `<Payment as Aggregate>::Command == OrderCommand`
+   |
+note: expected this to be `OrderCommand`
+  --> tests/ui/command_wrong_aggregate.rs:36:20
+   |
+36 |     type Command = ();
+   |                    ^^
+note: required by a bound in `cqrs_es_flow::Command::Aggregate`
+  --> src/command.rs
+   |
+   |     type Aggregate: Aggregate<Command = Self>;
+   |                               ^^^^^^^^^^^^^^ required by this bound in `Command::Aggregate`

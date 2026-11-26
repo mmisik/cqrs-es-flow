@@ -1,0 +1,5 @@
+error: duplicate step name `Same` (already used by state `A`)
+  --> tests/ui/duplicate_tag.rs:53:22
+   |
+53 |     #[workflow(tag = "Same")]
+   |                      ^^^^^^

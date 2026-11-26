@@ -1,0 +1,5 @@
+error: `#[derive(DomainEvent)]` supports enums and structs
+ --> tests/ui/union.rs:4:7
+  |
+4 | union U {
+  |       ^

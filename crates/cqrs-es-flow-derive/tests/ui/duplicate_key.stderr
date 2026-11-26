@@ -1,0 +1,5 @@
+error: duplicate `version`
+ --> tests/ui/duplicate_key.rs:4:33
+  |
+4 | #[domain_event(version = "1.0", version = "2.0")]
+  |                                 ^^^^^^^^^^^^^^^

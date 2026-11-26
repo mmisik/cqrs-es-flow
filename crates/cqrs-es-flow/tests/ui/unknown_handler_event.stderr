@@ -1,0 +1,5 @@
+error[E0220]: associated type `Refunded` not found for `Self`
+  --> tests/ui/unknown_handler_event.rs:50:74
+   |
+50 | #[cqrs_es_flow::event_handler(name = "r", on = Payment, events(Captured, Refunded))]
+   |                                                                          ^^^^^^^^ associated type `Refunded` not found

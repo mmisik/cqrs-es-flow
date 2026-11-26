@@ -1,0 +1,64 @@
+# cqrs-es-flow-derive
+
+`#[derive(DomainEvent)]` for [cqrs-es](https://crates.io/crates/cqrs-es). It has no dependency on
+cqrs-es-flow, and works for any cqrs-es user. With cqrs-es-flow, use it through
+`cqrs_es_flow::DomainEvent` (the `macros` feature, on by default).
+
+```rust
+use cqrs_es::DomainEvent as _; // the trait, for calling `event_type()`
+use cqrs_es_flow_derive::DomainEvent; // the derive: a different namespace, so both can be imported
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, DomainEvent)]
+#[domain_event(version = "1.0")]
+pub enum OrderEvent {
+    Placed { customer: String, total_cents: u64 },
+    #[domain_event(version = "2.0")]
+    StockReserved,
+    Paid(u64),
+}
+
+assert_eq!(OrderEvent::Paid(5).event_type(), "Paid");
+assert_eq!(OrderEvent::StockReserved.event_version(), "2.0");
+```
+
+## What it generates
+
+An `impl ::cqrs_es::DomainEvent` (marked `#[automatically_derived]`):
+
+* `event_type()` is the variant's identifier, exactly (`r#type` gives `"type"`). On a struct it is
+  the struct's identifier.
+* `event_version()` is the variant's `version`, else the type's `version`, else `"1.0"`.
+* Generics are carried over as written. The derive adds no bounds: put the ones `DomainEvent`
+  needs (`Serialize`, `DeserializeOwned`, `Clone`, `PartialEq`, `Debug`, `Send`, `Sync`) on the
+  type yourself.
+* An enum with no variants compiles (it has no values).
+* Unions are an error.
+
+The generated code names only `::cqrs_es`, so your crate needs `cqrs-es` as a dependency and
+nothing else.
+
+## Attributes
+
+Helper attribute `#[domain_event(..)]`:
+
+| Where | Key | |
+|---|---|---|
+| type | `version = "<non-empty string>"` | Default version of every variant. |
+| type | `crate = <path>` | Replaces `::cqrs_es`, for a crate that re-exports it (`crate = ::my_crate::cqrs_es`). |
+| variant | `version = "<non-empty string>"` | Version of this variant. |
+
+Several attributes on one item are merged; a key given twice is an error, as is an unknown key,
+an empty `version`, a `crate` on a variant, or any `#[domain_event]` on a field. The content of a
+version is not checked: cqrs-es upcasters decide what it means.
+
+## No renaming
+
+There is deliberately no `rename`. cqrs-es-flow selects events by name
+(`#[event_handler(events = ..)]`, `#[awaits]`, `#[wakes_on]`, `Filter`), and relies on
+`event_type()` being the variant's name. A rename would break those filters silently.
+
+## License
+
+Licensed under either of Apache License, Version 2.0 or
+MIT license at your option.

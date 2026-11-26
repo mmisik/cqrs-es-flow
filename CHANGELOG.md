@@ -1,0 +1,202 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+The four crates (`cqrs-es-flow`, `cqrs-es-flow-derive`, `cqrs-es-flow-macros`, `postgres-es-flow`) are released together
+and share a version.
+
+## [Unreleased]
+
+## [0.1.0]
+
+First release. Targets cqrs-es 0.5 and postgres-es 0.5, Rust 1.88, PostgreSQL 13 or later.
+
+### Added
+
+* **`#[derive(DomainEvent)]`** (new crate `cqrs-es-flow-derive`, no flow dependency; re-exported
+  as `cqrs_es_flow::DomainEvent` under the `macros` feature): implements `cqrs_es::DomainEvent`.
+  `event_type()` is always the variant's identifier (the struct's on a struct; never renamed,
+  because flow's name-based filters rely on it). `event_version()` is
+  `#[domain_event(version = "..")]` on the variant, else on the type, else `"1.0"`.
+  `#[domain_event(crate = path)]` replaces `::cqrs_es` for crates that re-export it. The
+  `conformance` feature now depends on the derive crate.
+* **Command routing** (`cqrs_es_flow::command`): `Command` (a command that knows its aggregate
+  type and id), `Handle<A>` (a cloneable, `Send + Sync` sender that hides the event store type,
+  with `send`, `send_to`, `send_with_id`, `send_to_with_id` and a metadata hook that cannot set
+  `flow.` keys), `Sent`, and an optional `CommandBus` (one handle per aggregate type; a duplicate
+  registration is refused). `Command` and `Handle` are in the prelude.
+  `#[derive(Command)]` (in `cqrs-es-flow-macros`, helper attribute `command`) finds the id field
+  of each variant; because clap uses the same attribute name, a type cannot derive both this and
+  clap's `Parser`/`Subcommand`.
+  `StepCtx::send`, `send_to` and `nth(n)` send with exactly the metadata `StepCtx::execute*`
+  passes, so moving a step between them changes no command id, and a repeat is
+  `Executed::Duplicate`; `From<AggregateError<E>> for StepError` lets a step write
+  `ctx.send(..).await?` (a domain rejection is `StepError::Fatal`, as with `from_aggregate`).
+  `CommandDeadline<A, D, F>` sends through a `Handle<A>` (`new` still takes a framework,
+  `from_handle` takes a handle) instead of naming the event store type. `testing::RecordingDispatch`
+  is a fake target for a `Handle`. No stored format changes: command ids, metadata keys and the
+  schema are as before.
+* **Queries and views** (`cqrs_es_flow::query`): `ReadQuery` (output and error are part of the
+  query), `QueryHandler` (with the `sources()` it reads, no default) and `QueryHandle<Q>`, a
+  cloneable, store-erased handle: `ask` runs the handler now; `ask_after(query, token | &Sent |
+  After::all([..]))` waits through `Consistency` until the handler's sources have handled the
+  command's events, and does not call the handler if the wait or the token lookup fails
+  (`QueryError`). `Consistency::token(&Sent)` and `Sources::view::<A, V>()` complete the read-your-writes
+  wiring. `ProjectedView` marks a cqrs-es `View` that flow keeps up to date, and `ViewHandler` runs
+  it through any `ViewRepository` (at least once; a repository error fails the event instead of
+  being swallowed like `GenericQuery` does). There is no query bus.
+* **`PgViewHandler`** (`postgres-es-flow`): runs a cqrs-es `View` inside the subscription
+  transaction on a table with the postgres-es view layout, so each event is applied exactly once
+  and `PostgresViewRepository::load` keeps reading the table. One writer per row is checked by
+  an ownership ledger, `flow_view_rows`, written in the same transaction: a row
+  written by anyone else (a `GenericQuery` still registered on the table, rows already in the
+  table, another subscription, an `UPDATE` or `DELETE` by hand) fails the event and eventually
+  parks the subscription. An edit of the payload alone that keeps the version is not detected.
+  An erasure deletes the row's record with it. A verified projection that matches a subscription's
+  checkpoint can be adopted with `PgViewHandler::adopt_existing_rows` (SQL `flow_adopt_view_rows`). The table
+  name is validated like `install_capture`'s. README, "Switching a view to a new writer": build
+  the new projection in a fresh table, wait for the committed head
+  (`PgFlowStore::committed_head`, which covers events still hidden by an older open
+  transaction), compare, then switch the readers.
+* **Global event log on Postgres** (`postgres-es-flow`): an `AFTER INSERT` trigger on the
+  postgres-es events table copies every event into `flow_log` in the writer's transaction
+  (`install_capture`, with backfill). Readers take rows in `(tx, position)` order below the
+  `pg_snapshot_xmin` horizon, so a transaction that commits late is never skipped. A per-aggregate
+  ordering guard parks a subscription instead of delivering out of order. NOTIFY is opt-in.
+  A `\u0000` escape in a `json` payload or metadata (jsonb cannot hold NUL) becomes U+FFFD in the
+  copy; the events row is untouched. An event whose key is still in `flow_log` (the aggregate's
+  events were deleted and its id re-used) is refused with SQLSTATE `FLW02`, not `23505`, so
+  postgres-es does not retry it as an `AggregateConflict`. `TRUNCATE` of the events table empties
+  `flow_log` (a statement trigger).
+* **Logical restores** (`postgres-es-flow`): data copied from another cluster
+  (`pg_dump` / `pg_restore`, logical replication) carries that cluster's transaction ids, so new
+  events would sort before the restored checkpoints and subscriptions would read nothing, silently.
+  While such ids are present, `begin_subscription` fails naming the fix and an `INSERT` into
+  `flow_log` fails with SQLSTATE `FLW03`. `rebase_after_logical_restore(&pool)` (SQL:
+  `flow_rebase_prepare` / `flow_rebase_step` / `flow_rebase_finish`) rewrites the restored ids into
+  this cluster's, in order, and moves checkpoints and workflow boundaries to match, so
+  subscriptions resume and waiting workflows wake on the same events; resumable and idempotent.
+  `claim_due` is gated the same way (`flow_restore_pending()`), from the restore until the rebase
+  has finished, so a worker started early runs no step or delivery against pre-rebase state.
+  `restored_from_another_cluster` detects it. README, "Backups and restores": physical backups keep
+  everything; what any restore loses.
+* **Erasing an aggregate's log copy**: `forget_aggregate(executor, type, id)` (also
+  `PgFlowStore::forget_aggregate` and the SQL function `flow_forget_aggregate`) deletes its
+  `flow_log` rows, in the caller's transaction if wanted; delete its events in the same
+  transaction. It also makes the id reusable.
+* **Schema migrations** (`postgres-es-flow`): `migrate(&PgPool)` applies the scripts with its own
+  ledger, `flow_schema_migrations` (version, checksum, applied time), under a fixed advisory lock
+  (`MIGRATE_LOCK_KEY`), one transaction per script, and refuses a changed checksum. It never
+  touches `_sqlx_migrations`, so it coexists with the application's own sqlx migrations in
+  either order. `MIGRATIONS` exposes the raw ordered SQL for other migration tools.
+* **Event handlers** (`EventHandler`, `TypedEventHandler`, `#[event_handler]`): checkpointed
+  subscriptions whose handler runs in the checkpoint transaction. Handlers reach the Postgres
+  transaction with `FlowTx::backend::<PgTx>()`, so projection writes are exactly-once. Failed
+  events are retried with backoff and then park the subscription; operators resume it.
+  `WorkerConfig::handler_timeout` limits each handler call, and `WorkerConfig::batch_budget`
+  (soft, default 5 s) ends a batch early: what was handled is committed as progress, and only an
+  event that itself times out, errors or panics is charged. On Postgres the subscription
+  transaction carries `statement_timeout` and `idle_in_transaction_session_timeout`, and a timed-out
+  handler's statement is cancelled with `pg_cancel_backend`, so a handler stalled in the database
+  releases its locks and the xmin horizon.
+* **Workflows** (`Workflow`, `State`, `#[workflow]`, `WorkflowStarter`): durable state machines
+  with sleeps, polling, awaits on aggregate events with an optional timeout, compensating steps,
+  retries and operator actions (retry, advance, terminate, restart; idempotent by operation id,
+  and an id already used for another instance or another action is refused with `Invalid`).
+  A worker claims only the workflows and deadline kinds it registered (`FlowStore::claim_due`
+  takes `DueRoutes`, in every claim branch), so an older worker in a rolling deploy cannot spend a
+  new workflow's retry budget before its step ever ran. A
+  step or deadline delivery claimed more often than its retry policy allows without ever
+  reporting back (the process crashed or the lease was lost each time) fails instead of being
+  reclaimed forever. The `#[workflow]` macro
+  checks the transition graph at compile time and generates the plumbing.
+* **Polling steps with an optional early wake-up**: `Next::poll(self, every)` re-enters the same
+  state after an interval (a self-transition: the state lists itself among its targets and is
+  `#[sleeps]`; each round is a new logical transition). `State::wake_on` (or
+  `#[wakes_on(Aggregate: Event | Event, id = ..)]` on the `#[workflow]` variant) names an event
+  that only makes the next round run sooner: the store arms it with the timer, under the same
+  per-transition boundary and catch-up scan as a wait, and a match makes the instance due now with
+  `Wake::Nudged` / `Ticked::Nudged` (the event is not delivered). A round that returns the same
+  step with an unchanged state writes no history; `InstanceMeta::polls` counts it. `WorkflowTest`
+  gains `expect_poll` and `expect_wake_on`.
+* **Deadlines** (`Deadline`, `#[derive(Deadline)]`, `DeadlineOwner`, `CommandDeadline`): "call the
+  owner at time T", scheduled and cancelled inside handler transactions, with generations so a
+  stale delivery is a recorded no-op.
+* **`Worker`**: runs subscriptions and one due queue for steps, wait expiries and deadline
+  deliveries; leases, retries, step timeouts, panic isolation, graceful shutdown on a
+  `CancellationToken`, and `run_once` for deterministic tests. Metrics through the `metrics`
+  facade. The `flow.step` and `flow.react` tracing spans carry the `correlation_id`.
+* **Idempotency contract**: commands sent by steps and deadlines carry a deterministic
+  `flow.command_id`; the receiving event store refuses a repeat atomically with the effect
+  (Postgres: the capture trigger's command ledger `flow_commands`, SQLSTATE `FLW01`, on by default;
+  `MemEventStore` likewise). `StepCtx::execute`, `execute_command`, `is_duplicate_command` and
+  `CommandDeadline` use it. A command id repeats exactly when the same logical transition re-runs:
+  operator `advance` and `restart` bump the instance's `transitions` (operator `retry` keeps it),
+  and a deadline delivery after `Outcome::Reschedule` is a new round (`Elapsed::round`) with a new
+  id.
+* **Read-your-writes** (`cqrs_es_flow::consistency`): every `Handle` send stamps its events with a
+  fresh `flow.write_id` (`WRITE_ID_KEY`, returned as `Sent::write_id`), and `Consistency::token`
+  resolves a `Sent` to that write's own position with `FlowStore::write_position(type, id,
+  write_id)`, falling back to `FlowStore::latest_position(type, id)` for a duplicate (new SPI
+  methods; their defaults fail, a conforming store implements them, and the conformance group
+  `positions` checks them; `MemFlowStore` and `PgFlowStore` do, the latter with one indexed
+  lookup on `flow_log`). On Postgres a missing receipt is told apart from an eventless command
+  by looking in the captured events tables themselves (`flow_capture_tables`): when
+  capture missed the write's events on their table, the lookup fails with `FLW04` instead of
+  answering "nothing to wait for" or an older position.
+  `Consistency::wait(&Sources, ConsistencyToken)` polls the checkpoints of the subscriptions a
+  read depends on until they pass the token. `wait` never
+  succeeds on an empty source list, fails at once on a parked source, reports an unknown source or
+  a store error at the deadline, and returns within its timeout plus one poll interval even if a
+  store call hangs. `ConsistencyToken` round-trips as `"<tx>.<position>"` and through serde.
+  Metric `flow_consistency_wait_seconds`, span `flow.consistency.wait`. The argument is written
+  down in `docs/notes/runtime.md`, "Read-your-writes". No migration.
+* **Testing without a database**: `MemFlowStore`, `MemEventStore`, `ManualClock`,
+  `testing::WorkflowTest`.
+* **Backend conformance suite** (feature `conformance`): `conformance::Harness` and
+  `conformance_tests!`, 81 store-agnostic checks of the `FlowStore` contract, run against both
+  `MemFlowStore` and `PgFlowStore`.
+* **`examples/checkout`**: an end-to-end example on Postgres (checkout workflow with a timeout and
+  compensation, a projection in the checkpoint transaction, an expiry deadline) with an in-memory
+  variant and integration tests.
+
+### Notes
+
+* Public API names are *workflow*, *event handler* and *worker*. Storage keeps the older
+  vocabulary on purpose: the table `flow_sagas`, the `saga` keys in instance JSON and command
+  metadata, and the metrics `flow_saga_steps_total`, `flow_saga_step_duration_seconds` and
+  `flow_react_failures_total`.
+* Operator actions live on `Worker::control()` (`Control`: retry, advance, terminate, restart,
+  resume a subscription). Storage keeps `operator.*` history kinds, `OperatorAction`,
+  `Operation` and `OperationOutcome`.
+* Waiting for something others produce is written as a poll: the step checks the current state
+  and either moves on or polls again, with `wake_on` as the hint. A missed hint costs latency (at
+  most the interval), never correctness. `Next::await_event` is for an event the step's own
+  command causes: it only sees events committed after the arming step's first claim, so it would
+  miss an earlier one (a payment captured before the workflow's first step ran) and time out.
+* Waits match events committed after the first claim of the step that armed them (one boundary
+  per logical transition, stored as a `pg_snapshot`).
+* The built-in wait matcher (`flow.waits`) starts at the readable head of the log when its
+  checkpoint is first created, instead of replaying the backlog; waits catch up on earlier events
+  when they are armed.
+* Do not combine with postgres-es 0.5's snapshot store under concurrent writers.
+* `flow_log` keeps a second, permanent copy of every payload and metadata, and `flow_sagas` /
+  `flow_history` keep workflow data. 0.1 has no pruning helpers apart from `forget_aggregate`;
+  see "Retention and erasure" in the postgres-es-flow README.
+* Triggers do not fire with `session_replication_role = replica` (data-only `pg_restore`,
+  logical replication apply): restore `flow_log` together with the events table, and rebase a
+  logical restore before starting the workers.
+* Stability: from 0.1, adding a field or a variant is not a breaking change. Config structs
+  (`WorkerConfig`, `RetryPolicy`, `PgFlowStoreOptions`, `CaptureOptions`) and the record structs
+  the library hands out or backends build (`Elapsed`, `LogEvent`, `InstanceMeta`,
+  `DeadlineRecord`, `SubscriptionInfo`, ...) are `#[non_exhaustive]`, as are the enums that may
+  grow (`Wake`, `Ticked`, `Transition`, `Outcome`, `WorkflowStatus`, `StepRecord`, ...). Build
+  configs from `Default` with the `with_*` setters, build records with their `new` constructors,
+  and match growing enums with a `_` arm. `Awaiting` (event or expiry), `LogPosition` and
+  `RawDeadlineKey` stay exhaustive on purpose. The migration scripts are frozen by a test that
+  pins their checksums.
+
+[Unreleased]: https://github.com/OWNER/cqrs-es-flow/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/OWNER/cqrs-es-flow/releases/tag/v0.1.0

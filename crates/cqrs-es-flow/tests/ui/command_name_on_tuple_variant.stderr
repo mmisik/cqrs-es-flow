@@ -1,0 +1,5 @@
+error: `id = order_id` names a field, which only fits a struct variant; `Place` needs `id = <index>`
+  --> tests/ui/command_name_on_tuple_variant.rs:34:20
+   |
+34 |     #[command(id = order_id)]
+   |                    ^^^^^^^^

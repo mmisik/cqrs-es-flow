@@ -1,0 +1,5 @@
+error[E0220]: associated type `Captrued` not found for `Self`
+  --> tests/ui/unknown_wakes_on_event.rs:52:25
+   |
+52 |     #[wakes_on(Payment: Captrued, id = self.id.clone())]
+   |                         ^^^^^^^^ associated type `Captrued` not found

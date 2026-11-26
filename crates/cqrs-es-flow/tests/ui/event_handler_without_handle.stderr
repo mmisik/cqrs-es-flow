@@ -1,0 +1,5 @@
+error: the impl block must contain `async fn handle(&self, tx: &mut FlowTx<'_>, event: &EventEnvelope<Aggregate>, log: &LogEvent) -> Result<(), EventHandlerError>`
+  --> tests/ui/event_handler_without_handle.rs:51:6
+   |
+51 | impl R {
+   |      ^

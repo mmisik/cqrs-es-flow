@@ -1,0 +1,5 @@
+error: a state cannot be both `#[sleeps]` and `#[awaits(..)]`: it is woken either by a timer or by an event
+  --> tests/ui/sleeps_and_awaits.rs:52:5
+   |
+52 |     #[sleeps]
+   |     ^

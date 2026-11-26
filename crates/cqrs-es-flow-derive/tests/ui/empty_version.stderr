@@ -1,0 +1,5 @@
+error: `version` must not be empty
+ --> tests/ui/empty_version.rs:4:26
+  |
+4 | #[domain_event(version = "")]
+  |                          ^^

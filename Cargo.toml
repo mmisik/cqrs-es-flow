@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cqrs-es-flow",
+    "crates/cqrs-es-flow-derive",
+    "crates/cqrs-es-flow-macros",
+    "crates/postgres-es-flow",
+    "examples/checkout",
+]
+# The design-phase spike is a standalone workspace so it never couples to the crates.
+exclude = ["spike"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/OWNER/cqrs-es-flow"
+keywords = ["cqrs", "event-sourcing", "saga", "workflow", "deadline"]
+categories = ["asynchronous", "database"]
+authors = ["Marek"]
+
+[workspace.dependencies]
+cqrs-es-flow = { path = "crates/cqrs-es-flow", version = "0.1.0", default-features = false }
+cqrs-es-flow-derive = { path = "crates/cqrs-es-flow-derive", version = "0.1.0" }
+cqrs-es-flow-macros = { path = "crates/cqrs-es-flow-macros", version = "0.1.0" }
+postgres-es-flow = { path = "crates/postgres-es-flow", version = "0.1.0" }
+
+cqrs-es = "0.5"
+postgres-es = { version = "0.5", default-features = false, features = ["runtime-tokio-rustls"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "json", "chrono", "uuid", "macros", "migrate", "runtime-tokio-rustls"] }
+
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+fastrand = "2"
+futures = "0.3"
+metrics = "0.24"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1.48", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
+
+# proc macros
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }
+
+# dev
+trybuild = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+print_stdout = "warn"

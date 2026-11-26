@@ -1,0 +1,53 @@
+[package]
+name = "cqrs-es-flow"
+description = "Durable subscriptions, event-driven workflows and generic deadlines for cqrs-es"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+authors.workspace = true
+include = ["src/**/*", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[features]
+default = ["macros", "mem", "testing"]
+## Re-export `#[workflow]`, `#[event_handler]`, `#[derive(Deadline)]` and `#[derive(DomainEvent)]`.
+macros = ["dep:cqrs-es-flow-macros", "dep:cqrs-es-flow-derive"]
+## In-memory store for tests and examples.
+mem = []
+## `WorkflowTest` given/wake/expect harness and `ManualClock` helpers.
+testing = ["mem"]
+## `cqrs_es_flow::conformance`: the store-agnostic conformance suite for backend authors.
+conformance = ["dep:cqrs-es-flow-derive"]
+
+[dependencies]
+cqrs-es-flow-derive = { workspace = true, optional = true }
+cqrs-es-flow-macros = { workspace = true, optional = true }
+cqrs-es.workspace = true
+chrono.workspace = true
+fastrand.workspace = true
+futures.workspace = true
+metrics.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# Enables the conformance suite for this crate's own tests.
+cqrs-es-flow = { path = ".", features = ["conformance", "mem", "testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+thiserror.workspace = true
+trybuild.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

@@ -1,0 +1,5 @@
+error: cannot tell which field of `Expire` is the aggregate id: add `id = field` to `#[command(..)]` or mark the field with `#[command(id)]` (a unit variant has no fields)
+  --> tests/ui/command_unit_variant.rs:35:5
+   |
+35 |     Expire,
+   |     ^^^^^^

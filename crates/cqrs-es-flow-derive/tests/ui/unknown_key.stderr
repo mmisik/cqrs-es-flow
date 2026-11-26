@@ -1,0 +1,5 @@
+error: unknown key `rename`; expected `version` or `crate`
+ --> tests/ui/unknown_key.rs:4:16
+  |
+4 | #[domain_event(rename = "X")]
+  |                ^^^^^^

@@ -1,0 +1,5 @@
+error: `Place` has two fields marked `#[command(id)]`; mark exactly one
+  --> tests/ui/command_two_id_fields.rs:37:9
+   |
+37 |         #[command(id)]
+   |         ^

@@ -1,0 +1,5 @@
+error: unknown key; expected `aggregate` or `id`
+  --> tests/ui/command_unknown_key.rs:32:30
+   |
+32 | #[command(aggregate = Order, name = "place")]
+   |                              ^^^^

@@ -1,0 +1,293 @@
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use cqrs_es::{Aggregate, AggregateError, CqrsFramework, EventStore};
+use uuid::Uuid;
+
+use crate::command::{Command, Handle};
+use crate::deadline::COMMAND_ID_KEY;
+use crate::idempotency::{Executed, execute_command};
+use crate::log::LogEvent;
+
+/// Namespace for deterministic workflow ids and command ids. Frozen.
+pub const WORKFLOW_ID_NAMESPACE: Uuid = Uuid::from_u128(0x0c4b_1d7e_52a9_4e3f_b8c6_91fe_2a40_7d15);
+
+/// Context of one step execution.
+#[derive(Clone, Debug)]
+pub struct StepCtx {
+    workflow: &'static str,
+    instance_id: Uuid,
+    step: String,
+    transition: u64,
+    attempt: u32,
+    now: DateTime<Utc>,
+    correlation_id: Option<String>,
+    parent_id: Option<Uuid>,
+    root_id: Option<Uuid>,
+}
+
+impl StepCtx {
+    /// A context for `instance_id` of workflow `workflow` at `step`. Used by the worker and tests.
+    pub fn new(
+        workflow: &'static str,
+        instance_id: Uuid,
+        step: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            workflow,
+            instance_id,
+            step: step.into(),
+            transition: 0,
+            attempt: 1,
+            now,
+            correlation_id: None,
+            parent_id: None,
+            root_id: None,
+        }
+    }
+
+    /// Sets the transition count (number of steps completed so far).
+    pub fn with_transition(mut self, transition: u64) -> Self {
+        self.transition = transition;
+        self
+    }
+
+    /// Sets the attempt (1-based).
+    pub fn with_attempt(mut self, attempt: u32) -> Self {
+        self.attempt = attempt;
+        self
+    }
+
+    /// Sets the correlation id.
+    pub fn with_correlation_id(mut self, correlation_id: Option<String>) -> Self {
+        self.correlation_id = correlation_id;
+        self
+    }
+
+    /// Sets parent and root instance ids.
+    pub fn with_lineage(mut self, parent_id: Option<Uuid>, root_id: Option<Uuid>) -> Self {
+        self.parent_id = parent_id;
+        self.root_id = root_id;
+        self
+    }
+
+    /// Workflow name.
+    pub fn workflow(&self) -> &'static str {
+        self.workflow
+    }
+
+    /// Instance id.
+    pub fn instance_id(&self) -> Uuid {
+        self.instance_id
+    }
+
+    /// Current step name.
+    pub fn step(&self) -> &str {
+        &self.step
+    }
+
+    /// Steps completed before this one.
+    pub fn transition(&self) -> u64 {
+        self.transition
+    }
+
+    /// Attempt of this step, 1-based.
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    /// The worker clock's "now" when the step started.
+    pub fn now(&self) -> DateTime<Utc> {
+        self.now
+    }
+
+    /// Correlation id.
+    pub fn correlation_id(&self) -> Option<&str> {
+        self.correlation_id.as_deref()
+    }
+
+    /// Parent instance.
+    pub fn parent_id(&self) -> Option<Uuid> {
+        self.parent_id
+    }
+
+    /// Root instance.
+    pub fn root_id(&self) -> Option<Uuid> {
+        self.root_id
+    }
+
+    /// Deterministic id for the command(s) this step sends: a uuid v5 of the instance and its
+    /// transition count. Stable across retries of the same step (and an operator retry), different
+    /// for the next step, including one an operator advanced or restarted to.
+    pub fn command_id(&self) -> Uuid {
+        self.command_id_for(0)
+    }
+
+    /// Like [`command_id`](Self::command_id) for the `n`-th command of a step sending several.
+    pub fn command_id_for(&self, n: u32) -> Uuid {
+        let mut name = Vec::with_capacity(28);
+        name.extend_from_slice(self.instance_id.as_bytes());
+        name.extend_from_slice(&self.transition.to_be_bytes());
+        name.extend_from_slice(&n.to_be_bytes());
+        Uuid::new_v5(&WORKFLOW_ID_NAMESPACE, &name)
+    }
+
+    /// Metadata to pass to `CqrsFramework::execute_with_metadata` for the step's first command.
+    pub fn command_metadata(&self) -> HashMap<String, String> {
+        self.command_metadata_for(0)
+    }
+
+    /// Like [`command_metadata`](Self::command_metadata) for the `n`-th command of a step
+    /// sending several (see [`command_id_for`](Self::command_id_for)).
+    pub fn command_metadata_for(&self, n: u32) -> HashMap<String, String> {
+        let mut m = HashMap::from([
+            (
+                COMMAND_ID_KEY.to_owned(),
+                self.command_id_for(n).to_string(),
+            ),
+            ("flow.saga".to_owned(), self.workflow.to_owned()),
+            ("flow.instance_id".to_owned(), self.instance_id.to_string()),
+            ("flow.step".to_owned(), self.step.clone()),
+        ]);
+        if let Some(c) = &self.correlation_id {
+            m.insert("correlation_id".to_owned(), c.clone());
+        }
+        m
+    }
+
+    /// Executes the step's first command on `aggregate_id`, stamped with
+    /// [`command_metadata`](Self::command_metadata). A retry of the same step is recognised by
+    /// the receiving event store and reported as [`Executed::Duplicate`], so the effect happens
+    /// once. Map the error with [`StepError::from_aggregate`](crate::StepError::from_aggregate).
+    pub async fn execute<A, ES>(
+        &self,
+        cqrs: &CqrsFramework<A, ES>,
+        aggregate_id: &str,
+        command: A::Command,
+    ) -> Result<Executed, AggregateError<A::Error>>
+    where
+        A: Aggregate,
+        ES: EventStore<A>,
+    {
+        self.execute_for(0, cqrs, aggregate_id, command).await
+    }
+
+    /// Like [`execute`](Self::execute) for the `n`-th command of a step sending several: each
+    /// `n` has its own command id, so two commands to the same aggregate do not shadow each
+    /// other.
+    pub async fn execute_for<A, ES>(
+        &self,
+        n: u32,
+        cqrs: &CqrsFramework<A, ES>,
+        aggregate_id: &str,
+        command: A::Command,
+    ) -> Result<Executed, AggregateError<A::Error>>
+    where
+        A: Aggregate,
+        ES: EventStore<A>,
+    {
+        execute_command(cqrs, aggregate_id, command, self.command_metadata_for(n)).await
+    }
+
+    /// Sends the step's first command through `handle`, routed by [`Command::aggregate_id`] and
+    /// stamped exactly like [`execute`](Self::execute): the metadata is
+    /// [`command_metadata`](Self::command_metadata) (plus the handle's hook keys that do not
+    /// collide), so moving a step from `execute` to `send` changes no command id. A retry of the
+    /// step is reported as [`Executed::Duplicate`].
+    ///
+    /// The error converts into [`StepError`](crate::StepError) with `?`, as
+    /// [`StepError::from_aggregate`](crate::StepError::from_aggregate) always did: a domain
+    /// rejection ([`AggregateError::UserError`]) becomes `StepError::Fatal` and fails the
+    /// workflow instance, while a conflict or an outage is transient. A command that the
+    /// aggregate may legitimately see twice (a replayed step) should therefore be idempotent by
+    /// state, not rejected.
+    pub async fn send<C: Command>(
+        &self,
+        handle: &Handle<C::Aggregate>,
+        command: C,
+    ) -> Result<Executed, AggregateError<<C::Aggregate as Aggregate>::Error>> {
+        self.nth(0).send(handle, command).await
+    }
+
+    /// Like [`send`](Self::send) for a plain command: `aggregate_id` is given explicitly. The
+    /// same error mapping applies.
+    pub async fn send_to<A: Aggregate + 'static>(
+        &self,
+        handle: &Handle<A>,
+        aggregate_id: &str,
+        command: A::Command,
+    ) -> Result<Executed, AggregateError<A::Error>> {
+        self.nth(0).send_to(handle, aggregate_id, command).await
+    }
+
+    /// The `n`-th command of a step that sends several (see
+    /// [`command_id_for`](Self::command_id_for)): `ctx.nth(1).send(&handle, command)`.
+    pub fn nth(&self, n: u32) -> NthCommand<'_> {
+        NthCommand { ctx: self, n }
+    }
+
+    /// Deterministic instance id for a workflow started by `event` (see [`Start::from_event`]).
+    ///
+    /// [`Start::from_event`]: super::Start::from_event
+    pub fn instance_id_for(workflow: &str, event: &LogEvent) -> Uuid {
+        let name = [
+            workflow,
+            &event.aggregate_type,
+            &event.aggregate_id,
+            &event.sequence.to_string(),
+        ]
+        .join("\u{1f}");
+        Uuid::new_v5(&WORKFLOW_ID_NAMESPACE, name.as_bytes())
+    }
+}
+
+/// `ctx.nth(n)`: the `send` methods of [`StepCtx`] for the `n`-th command of a step, which has
+/// its own command id so that two commands to one aggregate do not shadow each other.
+#[derive(Clone, Copy, Debug)]
+pub struct NthCommand<'a> {
+    ctx: &'a StepCtx,
+    n: u32,
+}
+
+impl NthCommand<'_> {
+    /// [`StepCtx::send`] with command id `n`.
+    pub async fn send<C: Command>(
+        self,
+        handle: &Handle<C::Aggregate>,
+        command: C,
+    ) -> Result<Executed, AggregateError<<C::Aggregate as Aggregate>::Error>> {
+        let id = command.aggregate_id();
+        self.send_to(handle, &id, command).await
+    }
+
+    /// [`StepCtx::send_to`] with command id `n`.
+    pub async fn send_to<A: Aggregate + 'static>(
+        self,
+        handle: &Handle<A>,
+        aggregate_id: &str,
+        command: A::Command,
+    ) -> Result<Executed, AggregateError<A::Error>> {
+        handle
+            .send_stamped(aggregate_id, command, self.ctx.command_metadata_for(self.n))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_ids_are_stable_per_transition() {
+        let id = Uuid::new_v4();
+        let a = StepCtx::new("s", id, "A", Utc::now()).with_transition(3);
+        let b = StepCtx::new("s", id, "A", Utc::now())
+            .with_transition(3)
+            .with_attempt(4);
+        let c = StepCtx::new("s", id, "B", Utc::now()).with_transition(4);
+        assert_eq!(a.command_id(), b.command_id());
+        assert_ne!(a.command_id(), c.command_id());
+        assert_ne!(a.command_id(), a.command_id_for(1));
+    }
+}

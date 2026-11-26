@@ -1,0 +1,5 @@
+error: `#[domain_event]` is not allowed on fields
+ --> tests/ui/field_attr.rs:6:9
+  |
+6 |         #[domain_event(version = "2.0")]
+  |         ^

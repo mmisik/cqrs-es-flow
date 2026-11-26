@@ -1,0 +1,5 @@
+error: `crate` is only allowed on the type
+ --> tests/ui/variant_crate.rs:5:20
+  |
+5 |     #[domain_event(crate = ::cqrs_es)]
+  |                    ^^^^^

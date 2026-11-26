@@ -1,0 +1,5 @@
+error: unknown transition target `Nowhere`: `Nowhere` is not a state of `Flow`
+  --> tests/ui/unknown_target.rs:51:12
+   |
+51 |     A(A) = Nowhere | B,
+   |            ^^^^^^^

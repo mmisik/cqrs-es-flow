@@ -1,0 +1,5 @@
+error: variant `Reserve` has no field `order_id`; add it or mark the id field with `#[command(id)]`
+  --> tests/ui/command_container_id_missing_in_variant.rs:35:5
+   |
+35 |     Reserve { id: String },
+   |     ^^^^^^^

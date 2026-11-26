@@ -1,0 +1,5 @@
+error: `id = 3` is an index, which only fits a tuple variant; `Place` needs `id = field_name`
+  --> tests/ui/command_index_on_struct_variant.rs:34:20
+   |
+34 |     #[command(id = 3)]
+   |                    ^

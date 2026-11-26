@@ -1,0 +1,5 @@
+error: missing `#[command(aggregate = ..)]`: a command needs the aggregate it is sent to
+  --> tests/ui/command_missing_aggregate.rs:32:10
+   |
+32 | pub enum OrderCommand {
+   |          ^^^^^^^^^^^^

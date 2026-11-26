@@ -1,0 +1,5 @@
+error: cannot tell which field of `Place` is the aggregate id: add `id = field` to `#[command(..)]` or mark the field with `#[command(id)]`
+  --> tests/ui/command_variant_without_id.rs:34:5
+   |
+34 |     Place { order_id: String },
+   |     ^^^^^

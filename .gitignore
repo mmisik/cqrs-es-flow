@@ -1,0 +1,33 @@
+# Rust build and test output
+target/
+**/*.rs.bk
+wip/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+/.aws/
+/.direnv/
+
+# Local tooling and editor state
+/.agents/
+/.claude/
+/.codex/
+CLAUDE.local.md
+/.idea/
+/.sync/
+/.vscode/
+/graphify-out/
+.DS_Store
+
+# Public documentation linked from the README
+/docs/**
+!/docs/architecture.md
+!/docs/notes/
+!/docs/notes/runtime.md
+
+# Scratch tests
+**/tests/zz_review_probe.rs
