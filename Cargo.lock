@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "cqrs-es-flow"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "cqrs-es",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "cqrs-es-flow-derive"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cqrs-es",
  "proc-macro2",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "cqrs-es-flow-macros"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "postgres-es-flow"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "cqrs-es",
