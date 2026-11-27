@@ -4,6 +4,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Chrono's maintenance advisory has no patched release. Keep it for public timestamp types and SQLx 0.8 timestamp codecs pending a compatible migration." },
+]
 
 [licenses]
 version = 2

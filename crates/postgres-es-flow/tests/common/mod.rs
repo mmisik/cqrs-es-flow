@@ -176,6 +176,22 @@ impl<N> SinkEventHandler<N> {
         self.failures = Arc::new(AtomicUsize::new(times));
         self
     }
+
+    fn take_failure(&self) -> bool {
+        let mut remaining = self.failures.load(Ordering::SeqCst);
+        while remaining > 0 {
+            match self.failures.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(current) => remaining = current,
+            }
+        }
+        false
+    }
 }
 
 impl<N: Name> EventHandler for SinkEventHandler<N> {
@@ -188,10 +204,7 @@ impl<N: Name> EventHandler for SinkEventHandler<N> {
     async fn handle(&self, tx: &mut FlowTx<'_>, event: &LogEvent) -> Result<(), EventHandlerError> {
         self.seen.fetch_add(1, Ordering::Relaxed);
         if self.fail_aggregate.as_deref() == Some(event.aggregate_id.as_str())
-            && self
-                .failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
+            && self.take_failure()
         {
             return Err(EventHandlerError::other(std::io::Error::other("boom")));
         }

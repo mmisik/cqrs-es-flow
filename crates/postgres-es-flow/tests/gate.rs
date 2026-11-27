@@ -56,12 +56,22 @@ fn spawn_writers(
                     } else {
                         1
                     };
-                    let Ok(prev) = budget.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |b| {
-                        (b > 0).then(|| b - want.min(b))
-                    }) else {
-                        return;
+                    let mut remaining = budget.load(Ordering::SeqCst);
+                    let count = loop {
+                        if remaining <= 0 {
+                            return;
+                        }
+                        let count = want.min(remaining);
+                        match budget.compare_exchange_weak(
+                            remaining,
+                            remaining - count,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break count,
+                            Err(current) => remaining = current,
+                        }
                     };
-                    let count = want.min(prev);
                     let agg = if rng.u8(0..100) < 25 {
                         format!("hot-{}", rng.usize(0..HOT))
                     } else {
