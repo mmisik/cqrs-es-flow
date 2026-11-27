@@ -528,7 +528,7 @@ ledger, so `migrate` would try to apply them again. Later releases append migrat
 | `src/queue.rs`, `src/writes.rs`, `src/control.rs` | the due queue, transactional writes, operator actions |
 
 The measurements behind these choices are in
-[`spike/log-gate/FINDINGS.md`](https://github.com/OWNER/cqrs-es-flow/blob/main/spike/log-gate/FINDINGS.md).
+[the log-gate spike findings](https://github.com/mmisik/cqrs-es-flow/blob/main/docs/notes/log-gate-findings.md).
 
 ## License
 

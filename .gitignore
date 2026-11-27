@@ -28,6 +28,10 @@ CLAUDE.local.md
 !/docs/architecture.md
 !/docs/notes/
 !/docs/notes/runtime.md
+!/docs/notes/log-gate-findings.md
+
+# Local copy of the PostgreSQL log prototype
+/spike/log-gate/
 
 # Scratch tests
 **/tests/zz_review_probe.rs
