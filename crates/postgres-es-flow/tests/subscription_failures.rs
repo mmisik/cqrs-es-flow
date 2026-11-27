@@ -321,7 +321,8 @@ async fn xid_holders(pool: &PgPool) -> i64 {
 /// `true` when every logged event is below the xmin horizon (readable by every subscription).
 async fn horizon_past_log(pool: &PgPool) -> bool {
     sqlx::query_scalar(
-        "SELECT coalesce(pg_snapshot_xmin(pg_current_snapshot()) > (SELECT max(tx) FROM flow_log), true)",
+        "SELECT NOT EXISTS (SELECT 1 FROM flow_log l
+                            WHERE l.tx >= pg_snapshot_xmin(pg_current_snapshot()))",
     )
     .fetch_one(pool)
     .await
