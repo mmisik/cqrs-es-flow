@@ -12,5 +12,7 @@ note: expected this to be `OrderCommand`
 note: required by a bound in `cqrs_es_flow::Command::Aggregate`
   --> src/command.rs
    |
+   | pub trait Command: Send + 'static {
+   |     /// The aggregate this command is sent to.
    |     type Aggregate: Aggregate<Command = Self>;
    |                               ^^^^^^^^^^^^^^ required by this bound in `Command::Aggregate`

@@ -17,6 +17,8 @@ help: the trait `From<A>` is not implemented for `ANext`
 note: required by a bound in `cqrs_es_flow::Next::<T>::poll`
   --> src/workflow/next.rs
    |
+   | impl<T> Next<T> {
+...
    |     pub fn poll<S: Into<T> + Sleeps>(state: S, every: Duration) -> Self {
    |                    ^^^^^^^ required by this bound in `Next::<T>::poll`
    = note: this error originates in the attribute macro `cqrs_es_flow::workflow` (in Nightly builds, run with -Z macro-backtrace for more info)
