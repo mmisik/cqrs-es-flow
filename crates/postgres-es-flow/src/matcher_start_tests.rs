@@ -62,10 +62,11 @@ async fn settle(pool: &PgPool) {
     }
 }
 
-/// The last log row, in read order.
+/// The last log row, in read order. Sort by the underlying xid8, before decoding it as text.
 async fn head(pool: &PgPool) -> LogPosition {
     let row = sqlx::query(
-        "SELECT tx::text AS tx, position FROM flow_log ORDER BY tx DESC, position DESC LIMIT 1",
+        "SELECT l.tx::text AS tx, l.position FROM flow_log l
+         ORDER BY l.tx DESC, l.position DESC LIMIT 1",
     )
     .fetch_one(pool)
     .await
@@ -158,9 +159,16 @@ async fn the_matcher_first_starts_at_the_readable_head_and_event_handlers_at_the
     pool: PgPool,
 ) {
     let store = store(&pool);
-    for seq in 1..=5 {
-        log_event(&pool, "pay-backlog", seq).await;
-    }
+    // Cross a digit boundary so sorting the text alias would pick xid 99 over xid 103.
+    sqlx::query(
+        "INSERT INTO flow_log (aggregate_type, aggregate_id, sequence, event_type, event_version,
+                               payload, metadata, tx)
+         SELECT 'Payment', 'pay-backlog', seq, 'Captured', '1.0', '{}', '{}', (98 + seq)::text::xid8
+           FROM generate_series(1, 5) AS seq",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     settle(&pool).await;
 
     first_begin(&store, WAITS_SUBSCRIPTION).await;
