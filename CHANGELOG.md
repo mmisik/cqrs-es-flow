@@ -9,6 +9,14 @@ and share a version.
 
 ## [Unreleased]
 
+### Added
+
+* `#[domain_event(version = ..)]` also accepts a path to a `&'static str` constant
+  (`version = schema_version::CANONICAL_EVENT_VERSION`), on the type and on variants. The path is
+  emitted verbatim into the generated `let version: &'static str = ..;`, so it resolves in the
+  event type's module; literals and paths mix, and variants that share one version still collapse
+  to a single `let`. Anything else than a string literal or a path is rejected at the attribute.
+
 ## [0.1.0]
 
 First release. Targets cqrs-es 0.5 and postgres-es 0.5, Rust 1.88, PostgreSQL 13 or later.

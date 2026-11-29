@@ -91,6 +91,48 @@ enum Through {
     Two { x: u8 },
 }
 
+mod schema_version {
+    pub const CANONICAL_EVENT_VERSION: &str = "1.0";
+    pub const NEXT: &str = "2.0";
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, DomainEvent)]
+#[domain_event(version = schema_version::CANONICAL_EVENT_VERSION)]
+enum PathVersion {
+    Placed {
+        total_cents: u64,
+    },
+    #[domain_event(version = schema_version::NEXT)]
+    Migrated,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, DomainEvent)]
+#[domain_event(version = schema_version::CANONICAL_EVENT_VERSION)]
+struct PathSnapshot {
+    n: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, DomainEvent)]
+#[domain_event(version = "1.0")]
+enum MixedForms {
+    Literal,
+    #[domain_event(version = schema_version::NEXT)]
+    Path,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, DomainEvent)]
+#[domain_event(version = schema_version::CANONICAL_EVENT_VERSION)]
+enum SamePathOnEveryVariant {
+    A,
+    B,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, DomainEvent)]
+#[domain_event(crate = reexport::cqrs_es, version = schema_version::CANONICAL_EVENT_VERSION)]
+enum PathThrough {
+    One,
+}
+
 #[test]
 fn event_type_is_the_variant_identifier() {
     // I1
@@ -175,6 +217,49 @@ fn crate_override_names_the_given_path() {
     assert_eq!(Through::One.event_version(), "5.0");
     fn assert_event<E: cqrs_es::DomainEvent>() {}
     assert_event::<Through>();
+}
+
+#[test]
+fn const_path_versions() {
+    // I2: a path version binds the constant, and a variant path overrides the type's.
+    assert_eq!(
+        PathVersion::Placed { total_cents: 1 }.event_version(),
+        "1.0"
+    );
+    assert_eq!(PathVersion::Migrated.event_version(), "2.0");
+    fn assert_event<E: cqrs_es::DomainEvent>() {}
+    assert_event::<PathVersion>();
+}
+
+#[test]
+fn const_path_version_on_a_struct() {
+    // I2
+    let snapshot = PathSnapshot { n: 1 };
+    assert_eq!(snapshot.event_type(), "PathSnapshot");
+    assert_eq!(snapshot.event_version(), "1.0");
+}
+
+#[test]
+fn literal_and_path_versions_mix() {
+    // I2: some variants keep a literal, others point at a constant.
+    assert_eq!(MixedForms::Literal.event_version(), "1.0");
+    assert_eq!(MixedForms::Path.event_version(), "2.0");
+}
+
+#[test]
+fn the_same_path_on_every_variant() {
+    // I2: all variants share one path version; the generated body collapses to one `let`.
+    assert_eq!(SamePathOnEveryVariant::A.event_version(), "1.0");
+    assert_eq!(SamePathOnEveryVariant::B.event_version(), "1.0");
+}
+
+#[test]
+fn a_path_version_with_a_crate_override() {
+    // I2, I3: the version path resolves in the enum's module, the trait through the override.
+    assert_eq!(PathThrough::One.event_version(), "1.0");
+    assert_eq!(PathThrough::One.event_type(), "One");
+    fn assert_event<E: cqrs_es::DomainEvent>() {}
+    assert_event::<PathThrough>();
 }
 
 /// `OrderV2` gained `currency` at version 2.0; stored 1.0 events lack it.

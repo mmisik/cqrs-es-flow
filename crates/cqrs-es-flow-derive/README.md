@@ -22,6 +22,21 @@ assert_eq!(OrderEvent::Paid(5).event_type(), "Paid");
 assert_eq!(OrderEvent::StockReserved.event_version(), "2.0");
 ```
 
+The `version` may also be a path to a `&'static str` constant, so every event of a crate can
+point at one canonical version:
+
+```rust
+mod schema_version {
+    pub const CANONICAL_EVENT_VERSION: &str = "1.0";
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, DomainEvent)]
+#[domain_event(version = schema_version::CANONICAL_EVENT_VERSION)]
+pub enum CartEvent {
+    Cleared,
+}
+```
+
 ## What it generates
 
 An `impl ::cqrs_es::DomainEvent` (marked `#[automatically_derived]`):
@@ -44,13 +59,16 @@ Helper attribute `#[domain_event(..)]`:
 
 | Where | Key | |
 |---|---|---|
-| type | `version = "<non-empty string>"` | Default version of every variant. |
+| type | `version = ..` | Default version of every variant: a non-empty string literal or a path to a `&'static str` constant. |
 | type | `crate = <path>` | Replaces `::cqrs_es`, for a crate that re-exports it (`crate = ::my_crate::cqrs_es`). |
-| variant | `version = "<non-empty string>"` | Version of this variant. |
+| variant | `version = ..` | Version of this variant; the same two forms as on the type. |
 
 Several attributes on one item are merged; a key given twice is an error, as is an unknown key,
 an empty `version`, a `crate` on a variant, or any `#[domain_event]` on a field. The content of a
-version is not checked: cqrs-es upcasters decide what it means.
+version is not checked: cqrs-es upcasters decide what it means. A path version is emitted
+verbatim into the generated `let version: &'static str = ..;`, so it resolves in the enum's
+module; literals and paths mix freely, and variants that share one version collapse to a single
+`let`.
 
 ## No renaming
 

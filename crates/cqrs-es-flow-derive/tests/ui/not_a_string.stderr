@@ -1,4 +1,4 @@
-error: expected a string literal
+error: expected a string literal or a path to a `&'static str` constant
  --> tests/ui/not_a_string.rs:4:26
   |
 4 | #[domain_event(version = 2)]
