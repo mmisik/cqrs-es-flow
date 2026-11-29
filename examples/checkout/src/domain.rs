@@ -7,7 +7,10 @@
 //! `Expire`) are idempotent by state: repeating one when the order is already where it leads
 //! is a no-op rather than an error. Flow delivers commands at least once, and its command-id
 //! check only helps for a command the aggregate would accept a second time. A strict
-//! "cannot confirm a confirmed order" would turn a harmless retry into a failed workflow.
+//! "cannot confirm a confirmed order" would turn a harmless retry into a failed workflow —
+//! unless the aggregate marks that rejection with `AlreadyDone`, which flow's stamped sends
+//! then treat as satisfied; the no-op-by-state style below keeps the aggregate's own vocabulary
+//! and needs nothing from flow.
 //!
 //! The one convention flow relies on is that `DomainEvent::event_type` returns the name of the
 //! enum variant (`#[derive(DomainEvent)]` guarantees it): a workflow's wake-up hint (`.events(["Captured"])`) and event handlers

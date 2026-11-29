@@ -159,7 +159,9 @@ impl StepCtx {
     /// Executes the step's first command on `aggregate_id`, stamped with
     /// [`command_metadata`](Self::command_metadata). A retry of the same step is recognised by
     /// the receiving event store and reported as [`Executed::Duplicate`], so the effect happens
-    /// once. Map the error with [`StepError::from_aggregate`](crate::StepError::from_aggregate).
+    /// once — and so is an [`AlreadyDone`](crate::AlreadyDone) rejection, the aggregate's own
+    /// "the effect already happened" (see [`crate::idempotency`]). Map the error with
+    /// [`StepError::from_aggregate`](crate::StepError::from_aggregate).
     pub async fn execute<A, ES>(
         &self,
         cqrs: &CqrsFramework<A, ES>,
@@ -168,6 +170,7 @@ impl StepCtx {
     ) -> Result<Executed, AggregateError<A::Error>>
     where
         A: Aggregate,
+        A::Error: 'static,
         ES: EventStore<A>,
     {
         self.execute_for(0, cqrs, aggregate_id, command).await
@@ -185,6 +188,7 @@ impl StepCtx {
     ) -> Result<Executed, AggregateError<A::Error>>
     where
         A: Aggregate,
+        A::Error: 'static,
         ES: EventStore<A>,
     {
         execute_command(cqrs, aggregate_id, command, self.command_metadata_for(n)).await
@@ -199,14 +203,20 @@ impl StepCtx {
     /// The error converts into [`StepError`](crate::StepError) with `?`, as
     /// [`StepError::from_aggregate`](crate::StepError::from_aggregate) always did: a domain
     /// rejection ([`AggregateError::UserError`]) becomes `StepError::Fatal` and fails the
-    /// workflow instance, while a conflict or an outage is transient. A command that the
-    /// aggregate may legitimately see twice (a replayed step) should therefore be idempotent by
-    /// state, not rejected.
+    /// workflow instance, while a conflict or an outage is transient. Two kinds of rejection do
+    /// not get that far: a duplicate commit (the ledger) and an
+    /// [`AlreadyDone`](crate::AlreadyDone) rejection (the aggregate saying the effect already
+    /// happened) both come back as [`Executed::Duplicate`], so a replayed step — including a
+    /// strict aggregate that refuses the repeat — proceeds instead of failing. A rejection
+    /// without the marker still fails the instance.
     pub async fn send<C: Command>(
         &self,
         handle: &Handle<C::Aggregate>,
         command: C,
-    ) -> Result<Executed, AggregateError<<C::Aggregate as Aggregate>::Error>> {
+    ) -> Result<Executed, AggregateError<<C::Aggregate as Aggregate>::Error>>
+    where
+        <C::Aggregate as Aggregate>::Error: 'static,
+    {
         self.nth(0).send(handle, command).await
     }
 
@@ -217,7 +227,10 @@ impl StepCtx {
         handle: &Handle<A>,
         aggregate_id: &str,
         command: A::Command,
-    ) -> Result<Executed, AggregateError<A::Error>> {
+    ) -> Result<Executed, AggregateError<A::Error>>
+    where
+        A::Error: 'static,
+    {
         self.nth(0).send_to(handle, aggregate_id, command).await
     }
 
@@ -256,7 +269,10 @@ impl NthCommand<'_> {
         self,
         handle: &Handle<C::Aggregate>,
         command: C,
-    ) -> Result<Executed, AggregateError<<C::Aggregate as Aggregate>::Error>> {
+    ) -> Result<Executed, AggregateError<<C::Aggregate as Aggregate>::Error>>
+    where
+        <C::Aggregate as Aggregate>::Error: 'static,
+    {
         let id = command.aggregate_id();
         self.send_to(handle, &id, command).await
     }
@@ -267,7 +283,10 @@ impl NthCommand<'_> {
         handle: &Handle<A>,
         aggregate_id: &str,
         command: A::Command,
-    ) -> Result<Executed, AggregateError<A::Error>> {
+    ) -> Result<Executed, AggregateError<A::Error>>
+    where
+        A::Error: 'static,
+    {
         handle
             .send_stamped(aggregate_id, command, self.ctx.command_metadata_for(self.n))
             .await

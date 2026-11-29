@@ -24,7 +24,9 @@
 //! Effects are at-least-once; commands sent with [`StepCtx::send`] or stamped with
 //! [`StepCtx::command_metadata`] or
 //! [`Elapsed::command_metadata`] are deduplicated by the receiving event store (see
-//! [`idempotency`]), which makes their effect effectively exactly-once.
+//! [`idempotency`]), which makes their effect effectively exactly-once. A strict aggregate that
+//! rejects a replay because the effect already happened says so with [`AlreadyDone`], and such
+//! a rejection satisfies the send exactly like a duplicate.
 //!
 //! # Naming
 //!
@@ -75,7 +77,9 @@ pub use deadline::{
 };
 pub use error::{DeliveryError, EventHandlerError, FlowError, StepError};
 pub use event_handler::{EventHandler, Typed, TypedEventHandler};
-pub use idempotency::{DuplicateCommand, Executed, execute_command, is_duplicate_command};
+pub use idempotency::{
+    AlreadyDone, DuplicateCommand, Executed, execute_command, is_already_done, is_duplicate_command,
+};
 pub use log::{Filter, LogEvent, LogPosition};
 pub use query::{
     After, ProjectedView, QueryError, QueryHandle, QueryHandler, ReadQuery, ViewHandler,
@@ -99,10 +103,10 @@ pub use cqrs_es_flow_macros::{Command, Deadline, event_handler, workflow};
 /// Everything an application usually needs.
 pub mod prelude {
     pub use crate::{
-        AwaitSpec, Awaiting, Awaits, Command, Deadline, DeadlineKey, DeadlineOwner, Elapsed,
-        EventHandler, EventHandlerError, Filter, FlowTx, Handle, LogEvent, Next, Outcome, Sleeps,
-        Start, State, StepCtx, StepError, Ticked, TypedEventHandler, Wake, Worker, Workflow,
-        WorkflowStarter, WorkflowState,
+        AlreadyDone, AwaitSpec, Awaiting, Awaits, Command, Deadline, DeadlineKey, DeadlineOwner,
+        Elapsed, EventHandler, EventHandlerError, Filter, FlowTx, Handle, LogEvent, Next, Outcome,
+        Sleeps, Start, State, StepCtx, StepError, Ticked, TypedEventHandler, Wake, Worker,
+        Workflow, WorkflowStarter, WorkflowState,
     };
 }
 

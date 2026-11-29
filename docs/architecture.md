@@ -189,10 +189,17 @@ effect:
   for `DuplicateCommand` in the `UnexpectedError` source chain or the marker
   `flow_duplicate_command` in its text. `execute_command` / `StepCtx::execute` return
   `Executed::Duplicate`; `CommandDeadline` maps it to `Outcome::Applied`.
+* The aggregate can also say "already done" itself: a `UserError` whose source chain carries
+  `cqrs_es_flow::AlreadyDone` (as the error, or under a variant via `#[from]` / `#[source]`) is
+  classified by the same stamped sends as `Executed::Duplicate` (`is_already_done` recognises
+  it), so a strict aggregate's replay — a crash after the effect came from some other send, an
+  operator restart with a fresh command id — satisfies the step instead of failing the
+  workflow. A rejection without the marker stays a domain error: make commands steps send
+  idempotent by state, or mark the "already done" rejections.
 * Not covered: external side effects (use the ids as idempotency keys), commands without the
   metadata, commands that produced no events the first time, commits before installation, and a
-  repeat the aggregate itself rejects (that is a domain error, so make the commands steps send
-  idempotent by state). No outbox: see the ADR addendum.
+  repeat the aggregate rejects **without** the `AlreadyDone` marker (that is a genuine domain
+  error). No outbox: see the ADR addendum.
 
 ## Testing
 

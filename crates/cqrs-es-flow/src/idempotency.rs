@@ -19,6 +19,27 @@
 //!
 //! Only commands that carried the key *and produced events* are recorded. See the "Idempotency
 //! contract" section of the README for what that does and does not cover.
+//!
+//! # The aggregate's own "already done"
+//!
+//! The ledger only sees commands that flow sent. When the effect already happened through some
+//! *other* send — an HTTP handler placed the order, an operator restarted the workflow so the
+//! next command id misses the ledger — the aggregate itself is the one that knows. It says so by
+//! rejecting the command with [`AlreadyDone`] in the error's source chain: as the error itself,
+//! or under a variant via thiserror's `#[from]` / `#[source]`. Every send stamped with a
+//! command id (`execute_command`, `Handle::send_with_id`, [`StepCtx::send`](crate::StepCtx::send)
+//! and [`StepCtx::execute`](crate::StepCtx::execute), and through them `CommandDeadline`)
+//! classifies such a rejection as
+//! [`Executed::Duplicate`], exactly like a ledger duplicate: the send is satisfied, the step
+//! proceeds and records no failure. [`is_already_done`] is the recognition helper —
+//! [`is_duplicate_command`]'s counterpart on the domain side.
+//!
+//! A rejection without the marker is untouched: a genuine rejection ("out of stock") is data the
+//! step fails on, a replay is idempotency. The decision this fixes — a replayed strict command
+//! must not fail the workflow — is recorded here because both classifications meet in `classify`:
+//! the store saying "already committed" and the aggregate saying "already happened" are one
+//! outcome, and the predicate alternative (a replay check at every call site) was rejected in
+//! favour of classifying the aggregate's own error.
 
 use std::collections::HashMap;
 use std::error::Error as StdError;
@@ -89,6 +110,77 @@ pub fn is_duplicate_command<E: StdError>(err: &AggregateError<E>) -> bool {
     }
 }
 
+/// A domain rejection that means the command's effect already happened.
+///
+/// An aggregate returns it (as its error, or chained under a variant with thiserror's
+/// `#[from]` / `#[source]`) when a command arrives that it would have accepted, but its effect
+/// is already in place — the repeat of a strict command after a crash, a create command for an
+/// instance that already exists. Every send stamped with `flow.command_id` treats such a
+/// rejection as [`Executed::Duplicate`]: satisfied, no failure recorded, the workflow moves on.
+///
+/// ```
+/// # use cqrs_es_flow::AlreadyDone;
+/// #[derive(Debug, thiserror::Error)]
+/// enum OrderError {
+///     #[error("the order is already confirmed")]
+///     AlreadyConfirmed(#[from] AlreadyDone),
+///     #[error("out of stock")]
+///     OutOfStock,
+/// }
+///
+/// fn refuse_a_repeat() -> Result<(), OrderError> {
+///     // A strict repeat: the effect is already in place, so say so with the marker. A workflow
+///     // step replaying this command treats it as `Executed::Duplicate`, not as a failure.
+///     Err(AlreadyDone::new("already confirmed").into())
+/// }
+///
+/// # assert_eq!(refuse_a_repeat().unwrap_err().to_string(), "the order is already confirmed");
+/// ```
+///
+/// `OutOfStock` carries no marker: it is a genuine rejection and stays a fatal step error.
+///
+/// Non-exhaustive: build one with [`new`](Self::new).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+#[error("already done: {message}")]
+pub struct AlreadyDone {
+    /// What is already done, as the aggregate phrased it.
+    pub message: String,
+}
+
+impl AlreadyDone {
+    /// An "already done" rejection: the command's effect is already in place, phrased as
+    /// `message`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+/// Whether `err` is a domain rejection (`AggregateError::UserError`) whose source chain carries
+/// [`AlreadyDone`] — the aggregate's way of saying the command's effect already happened (see
+/// the [module docs](self)). Every stamped send classifies it as [`Executed::Duplicate`].
+///
+/// Never true for [`is_duplicate_command`] failures, conflicts or connection errors, and never
+/// for a `UserError` without the marker: a genuine rejection stays a rejection. The walk starts
+/// at the error itself and follows `source()`, so the marker may be the error, a variant's
+/// `#[from]` payload, or deeper.
+pub fn is_already_done<E: StdError + 'static>(err: &AggregateError<E>) -> bool {
+    let AggregateError::UserError(e) = err else {
+        return false;
+    };
+    let head: &(dyn StdError + 'static) = e;
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(head);
+    while let Some(e) = cur {
+        if e.is::<AlreadyDone>() {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 /// What [`execute_command`] did.
 ///
 /// Non-exhaustive: match it with a `_` arm.
@@ -97,12 +189,16 @@ pub fn is_duplicate_command<E: StdError>(err: &AggregateError<E>) -> bool {
 pub enum Executed {
     /// The command ran (it may have produced no events).
     Applied,
-    /// An earlier delivery of the same command id already committed; nothing was written.
+    /// The effect is already in place and nothing was written now: an earlier delivery of the
+    /// same command id already committed (a ledger duplicate), or the aggregate rejected the
+    /// command with an [`AlreadyDone`] rejection.
     Duplicate,
 }
 
 /// Executes `command` on `aggregate_id` with `metadata` (which should carry
-/// [`COMMAND_ID_KEY`]) and reports a duplicate as [`Executed::Duplicate`] instead of an error.
+/// [`COMMAND_ID_KEY`]) and reports a duplicate as [`Executed::Duplicate`] instead of an error —
+/// a refused commit whose command id was already committed, or an [`AlreadyDone`] rejection by
+/// the aggregate (see the [module docs](self)).
 ///
 /// Every other error is returned unchanged.
 pub async fn execute_command<A, ES>(
@@ -113,6 +209,7 @@ pub async fn execute_command<A, ES>(
 ) -> Result<Executed, AggregateError<A::Error>>
 where
     A: Aggregate,
+    A::Error: 'static,
     ES: EventStore<A>,
 {
     debug_assert!(
@@ -126,14 +223,15 @@ where
 }
 
 /// The one mapping of a command stamped with `flow.command_id`: success is
-/// [`Executed::Applied`], a duplicate commit is [`Executed::Duplicate`], any other error is
-/// returned unchanged.
-pub(crate) fn classify<E: StdError>(
+/// [`Executed::Applied`], a ledger duplicate or an [`AlreadyDone`] rejection is
+/// [`Executed::Duplicate`], any other error is returned unchanged.
+pub(crate) fn classify<E: StdError + 'static>(
     result: Result<(), AggregateError<E>>,
 ) -> Result<Executed, AggregateError<E>> {
     match result {
         Ok(()) => Ok(Executed::Applied),
         Err(e) if is_duplicate_command(&e) => Ok(Executed::Duplicate),
+        Err(e) if is_already_done(&e) => Ok(Executed::Duplicate),
         Err(e) => Err(e),
     }
 }
@@ -202,5 +300,47 @@ mod tests {
         #[error("flow_duplicate_command")]
         struct Sneaky;
         assert!(!is_duplicate_command(&AggregateError::UserError(Sneaky)));
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("strict: {0}")]
+    struct Strict(#[from] AlreadyDone);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("wrapped: {0}")]
+    struct Outer(#[source] Strict);
+
+    #[test]
+    fn an_already_done_rejection_is_a_duplicate() {
+        // The marker as the aggregate error itself...
+        let e = AggregateError::UserError(AlreadyDone::new("already confirmed"));
+        assert!(is_already_done(&e));
+        assert_eq!(classify(Err(e)).unwrap(), Executed::Duplicate);
+        // ...under a `#[from]` variant...
+        let e = AggregateError::UserError(Strict(AlreadyDone::new("already exists")));
+        assert!(is_already_done(&e));
+        assert_eq!(classify(Err(e)).unwrap(), Executed::Duplicate);
+        // ...and deeper in the source chain.
+        let e = AggregateError::UserError(Outer(Strict(AlreadyDone::new("already settled"))));
+        assert!(is_already_done(&e));
+        assert_eq!(classify(Err(e)).unwrap(), Executed::Duplicate);
+    }
+
+    #[test]
+    fn a_genuine_rejection_stays_an_error() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("out of stock")]
+        struct OutOfStock;
+
+        let e = AggregateError::UserError(OutOfStock);
+        assert!(!is_already_done(&e));
+        assert!(classify(Err(e)).is_err());
+        // A marker inside an infrastructure error is not a domain rejection either: only
+        // `UserError` means "the aggregate decided".
+        let e: AggregateError<Strict> = AggregateError::UnexpectedError(Box::new(Strict(
+            AlreadyDone::new("already confirmed"),
+        )));
+        assert!(!is_already_done(&e));
+        assert!(!is_duplicate_command(&e));
     }
 }
