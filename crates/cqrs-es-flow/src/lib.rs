@@ -67,7 +67,7 @@ pub mod mem;
 pub mod testing;
 
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use command::{Command, CommandBus, Handle, Sent, WRITE_ID_KEY};
+pub use command::{Command, CommandBus, Dispatch, Handle, Sent, WRITE_ID_KEY};
 pub use consistency::{Consistency, ConsistencyToken, Sources, WaitError};
 pub use deadline::{
     CommandDeadline, Deadline, DeadlineKey, DeadlineOwner, Elapsed, Outcome, RawDeadlineKey,
