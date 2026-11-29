@@ -9,6 +9,17 @@ and share a version.
 
 ## [Unreleased]
 
+### Added
+
+* **Correlation id on the worker's spans.** `flow.react`, `flow.step` and `flow.deadline` carry an
+  optional `correlation_id` field, read from the triggering event's metadata (for `flow.react`,
+  and for `flow.step` when the instance has no stored correlation id) or from the deadline
+  payload's top-level object (`flow.deadline`). The metadata key is configurable with
+  `WorkerConfig::with_correlation_key` and defaults to `"correlation_id"`. Only that one value is
+  recorded — never payloads or other metadata — and spans without a correlation id leave the field
+  unset. The batch span (`flow.subscription_batch`) carries none: it opens before any
+  event is read. See `docs/notes/runtime.md`, "Spans".
+
 ## [0.1.0]
 
 First release. Targets cqrs-es 0.5 and postgres-es 0.5, Rust 1.88, PostgreSQL 13 or later.

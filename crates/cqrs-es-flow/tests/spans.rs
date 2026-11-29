@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use serde::{Deserialize, Serialize};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
@@ -101,6 +102,181 @@ async fn step_and_react_spans_carry_the_correlation_id() {
             f.get("correlation_id").map(String::as_str),
             Some("corr-42"),
             "{f:?}"
+        );
+    }
+}
+
+// ---- deadline fixtures for the span tests ---------------------------------------------------------
+
+/// A deadline whose payload may carry the correlation id under the configured key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TraceExpiry {
+    note: String,
+    #[serde(default)]
+    trace_id: Option<String>,
+}
+
+impl cqrs_es_flow::Deadline for TraceExpiry {
+    const KIND: &'static str = "trace_expiry";
+}
+
+/// Schedules one `TraceExpiry` per placed order, due now. The payload of `o1` carries
+/// `trace_id`; every other order's does not.
+struct TraceDeadlineHandler;
+
+impl EventHandler for TraceDeadlineHandler {
+    const NAME: &'static str = "trace_deadlines";
+
+    fn filter(&self) -> Filter {
+        Filter::aggregate::<Order>().events(["Placed"])
+    }
+
+    async fn handle(&self, tx: &mut FlowTx<'_>, event: &LogEvent) -> Result<(), EventHandlerError> {
+        let trace_id = (event.aggregate_id == "o1").then(|| "t-9".to_owned());
+        let now = tx.now();
+        tx.deadlines()
+            .schedule(
+                DeadlineKey::<TraceExpiry>::for_aggregate::<Order>(&event.aggregate_id),
+                now,
+                &TraceExpiry {
+                    note: event.aggregate_id.clone(),
+                    trace_id,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+/// Applies every delivery.
+struct TraceOwner;
+
+impl DeadlineOwner for TraceOwner {
+    type Deadline = TraceExpiry;
+
+    async fn elapsed(&self, _: Elapsed<TraceExpiry>) -> Result<Outcome, DeliveryError> {
+        Ok(Outcome::Applied)
+    }
+}
+
+#[tokio::test]
+async fn custom_key_feeds_react_step_and_deadline_spans() {
+    let collect = Arc::new(Collect::default());
+    let _guard = tracing::subscriber::set_default(Sub(Arc::clone(&collect)));
+
+    let w = World::new();
+    let rt = w
+        .builder()
+        .config(test_config().with_correlation_key("trace_id"))
+        .workflow(CheckoutWorkflow {
+            orders: Arc::clone(&w.orders),
+            window: chrono::Duration::minutes(30),
+        })
+        .starter(CheckoutStarter)
+        .event_handler(TraceDeadlineHandler)
+        .deadline_owner(TraceOwner)
+        .build()
+        .unwrap();
+    // `o1`: no metadata at all; its awaited event carries the configured key.
+    w.orders.execute("o1", OrderCmd::Place).await.unwrap();
+    // `o2`: placed under both keys. `trace_id` is the configured one (the react span reads it);
+    // `correlation_id` seeds the instance's stored id, which the step spans carry regardless of
+    // the configured key.
+    w.orders
+        .execute_with_metadata(
+            "o2",
+            OrderCmd::Place,
+            HashMap::from([
+                ("correlation_id".to_owned(), "wrong".to_owned()),
+                ("trace_id".to_owned(), "t-2".to_owned()),
+            ]),
+        )
+        .await
+        .unwrap();
+    // The first pass runs the Begin steps (arming the waits) and the deadlines; waits only
+    // match events committed after the arming claim, so the awaited capture happens next.
+    rt.run_once().await.unwrap();
+    w.payments
+        .execute_with_metadata(
+            "pay-o1",
+            Capture(100),
+            HashMap::from([("trace_id".to_owned(), "t-9".to_owned())]),
+        )
+        .await
+        .unwrap();
+    rt.run_once().await.unwrap();
+
+    // Sorted so the assertion is order-independent.
+    let correlations = |spans: &[(u64, &'static str, Fields)], name: &str, step: &str| {
+        let mut found: Vec<Option<String>> = spans
+            .iter()
+            .filter(|(_, n, f)| {
+                *n == name && (step.is_empty() || f.get("step").map(String::as_str) == Some(step))
+            })
+            .map(|(_, _, f)| f.get("correlation_id").cloned())
+            .collect();
+        found.sort();
+        found
+    };
+    let spans = collect.spans.lock().unwrap();
+    // React spans (two subscriptions handle each Placed event): only `trace_id` is read;
+    // the `correlation_id` metadata of `o2` reaches no react span.
+    let reacts = correlations(&spans, "flow.react", "");
+    assert_eq!(
+        reacts.len(),
+        4,
+        "both subscriptions react to both events: {spans:?}"
+    );
+    assert_eq!(
+        reacts,
+        vec![None, None, Some("t-2".to_owned()), Some("t-2".to_owned())]
+    );
+    // Step spans: a Started run has only the stored id (o2), an event-woken run falls back to
+    // the waking event's `trace_id` (o1's WaitPay).
+    let begins = correlations(&spans, "flow.step", "Begin");
+    assert_eq!(begins.len(), 2, "both instances should start: {spans:?}");
+    assert_eq!(begins, vec![None, Some("wrong".to_owned())]);
+    let wait_pay = correlations(&spans, "flow.step", "WaitPay");
+    assert_eq!(wait_pay, vec![Some("t-9".to_owned())], "{spans:?}");
+    // Deadline spans: the payload of `o1` carries `trace_id`, the payload of `o2` does not.
+    let deadlines = correlations(&spans, "flow.deadline", "");
+    assert_eq!(
+        deadlines.len(),
+        2,
+        "both deadlines should deliver: {spans:?}"
+    );
+    assert_eq!(deadlines, vec![None, Some("t-9".to_owned())]);
+}
+
+#[tokio::test]
+async fn absent_key_leaves_the_field_unrecorded() {
+    let collect = Arc::new(Collect::default());
+    let _guard = tracing::subscriber::set_default(Sub(Arc::clone(&collect)));
+
+    let w = World::new();
+    let rt = w
+        .builder()
+        .workflow(CheckoutWorkflow {
+            orders: Arc::clone(&w.orders),
+            window: chrono::Duration::minutes(30),
+        })
+        .starter(CheckoutStarter)
+        .build()
+        .unwrap();
+    w.orders.execute("o1", OrderCmd::Place).await.unwrap();
+    rt.run_once().await.unwrap();
+
+    let spans = collect.spans.lock().unwrap();
+    let steps = spans.iter().filter(|(_, n, _)| *n == "flow.step").count();
+    let reacts = spans.iter().filter(|(_, n, _)| *n == "flow.react").count();
+    assert!(steps > 0 && reacts > 0, "no spans captured: {spans:?}");
+    for (name, _, f) in spans
+        .iter()
+        .filter(|(_, n, _)| *n == "flow.step" || *n == "flow.react")
+    {
+        assert!(
+            !f.contains_key("correlation_id"),
+            "{name} recorded a correlation id without any metadata: {f:?}"
         );
     }
 }
