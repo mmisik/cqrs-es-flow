@@ -28,6 +28,30 @@ and share a version.
   they are the last copy of the erased events; the caller erases them explicitly and sends
   again.
 
+* **An instance query API** (`cqrs_es_flow::store`): operator tooling can finally enumerate,
+  inspect and count workflow instances. `FlowStore::list_instances(filter)` lists envelopes
+  (`InstanceMeta`) filtered by workflow name, status set and half-open created/updated windows,
+  ordered `(created_at DESC, id DESC)` — stable, never shifting — and bounded by a mandatory
+  server-side `LIMIT` (default 50, hard cap 500) with keyset paging through the page's
+  `next_cursor` (`InstanceFilter::after`), never offset paging. `FlowStore::instance_view(id,
+  options)` returns one instance's envelope, step state, wake *kind* and bounded recent history;
+  `FlowStore::instance_summary(workflow)` returns per-status counts per workflow, ordered by
+  workflow name. Privacy stance (strict by default): listings never carry step states or wake
+  values, the view reports the wake as its kind string only, and history `detail` — error
+  texts, operator reasons, actor names — is omitted (`detail = null`, the column not even read)
+  unless `InstanceViewOptions::with_history_detail` is set. The three methods have failing
+  defaults on `FlowStore` (like `latest_position`), are implemented by both `MemFlowStore` and
+  `PgFlowStore` as plain lock-free reads of committed rows, and are covered by a new
+  conformance group `queries` (both backends run it, so the Postgres SQL and the shared filter
+  definition `InstanceFilter::matches` are checked against the same expectations). New tests:
+  `crates/postgres-es-flow/tests/instance_queries.rs` drives instances through the real
+  `Worker` into running, waiting (parked), failed, cancelled and completed states and checks
+  the filters, paging, summary and the redaction stance. No schema change: at 10k instances
+  every query shape is cheap on the shipped indexes (workflow-filtered pages sub-millisecond
+  through `flow_sagas_by_step`; the unfiltered page ~2-3 ms; measured with EXPLAIN ANALYZE),
+  and the crossover guidance (an index on `(saga, created_at, id)` past ~100k) is recorded in
+  `docs/notes/runtime.md`, "Instance queries".
+
 * **"Already done" rejections** (`cqrs_es_flow::AlreadyDone`, `is_already_done`): an aggregate
   can mark the rejections that mean "the command's effect already happened" — a replayed strict
   command after a crash, a create command for an instance some other send already made — by

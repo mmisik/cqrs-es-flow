@@ -63,6 +63,11 @@ to the application's database is the `flow_*` tables and one trigger on the even
 * `Deadline` (payload, `KIND`) + `DeadlineOwner` (`elapsed -> Outcome`), `DeadlineKey<D>`,
   `stable_deadline_id` (frozen namespace), `CommandDeadline` for the one-command case.
 * `store::FlowStore` / `SubscriptionTx`: the backend SPI. Every fenced write takes a `Claim`.
+  The read side for operator tooling is on the same SPI: `list_instances` (filtered, keyset-paged
+  listings), `instance_view` (one instance with state, wake kind and bounded history) and
+  `instance_summary` (per-status counts per workflow) — plain reads that never take a lock the
+  worker needs, with payloads (step states, wake values, history detail) kept out of listings by
+  default.
 
 ## The log and the delivery horizon (Postgres)
 
@@ -159,7 +164,8 @@ in tests, `PgFlowStoreOptions::use_worker_clock`). A claim takes a lease and inc
 count. A worker that dies leaves an expired lease, which the next poll reclaims under a new token;
 the old worker's late `finish_step` gets `ClaimLost`. Panics, timeouts and `StepError::Transient`
 retry with backoff until the workflow's `RetryPolicy` is exhausted, then the instance fails and is
-visible to operators (`Control::retry`, `advance`, `terminate`, `restart`).
+visible to operators (`Control::retry`, `advance`, `terminate`, `restart`), who find instances
+through the store's query API (`list_instances`, `instance_view`, `instance_summary`).
 
 ## Ordering and delivery guarantees
 
@@ -208,8 +214,9 @@ effect:
 * The Postgres tests run the real `PgFlowStore` and the real `Worker` (there is no store wrapper
   or stub in between) against a live database, one throwaway database per test.
 * One store-agnostic conformance suite (`cqrs_es_flow::conformance`, feature `conformance`) encodes
-  the `FlowStore` contract as 81 checks (subscriptions, workflows, waits and the boundary,
-  polls and wake-up hints, deadlines, operators, log positions, command dedupe). `conformance_tests!` expands it against a backend's
+  the `FlowStore` contract as 85 checks (subscriptions, workflows, waits and the boundary,
+  polls and wake-up hints, deadlines, operators, log positions, command dedupe, instance
+  queries). `conformance_tests!` expands it against a backend's
   `Harness`; both `MemFlowStore` and `PgFlowStore` run it, and a third-party backend can too.
   Backend-specific tests (query plans, trigger install, xmin hazards, the 10k-event gate,
   concurrency) stay next to their backend.

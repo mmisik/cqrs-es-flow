@@ -21,6 +21,11 @@
 //! Requires PostgreSQL 13 or later. Do not combine with postgres-es 0.5's snapshot store under
 //! concurrent writers (see the README).
 //!
+//! Operator tooling reads instances through the [`FlowStore`](cqrs_es_flow::store::FlowStore)
+//! query methods (`list_instances`, `instance_view`, `instance_summary`): plain, lock-free
+//! `SELECT`s with server-side limits — see `cqrs_es_flow::store`'s query module for the
+//! ordering, paging and privacy contract.
+//!
 //! # Getting started
 //!
 //! Run [`migrate`] (or apply [`MIGRATIONS`] with your own tool), then [`install_capture`] on the events table postgres-es writes to, then
@@ -40,6 +45,7 @@ mod control;
 mod forget;
 pub mod install;
 mod log;
+mod query;
 mod queue;
 mod restore;
 mod schema;

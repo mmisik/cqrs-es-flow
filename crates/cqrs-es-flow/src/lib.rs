@@ -18,7 +18,7 @@
 //! | [`Command`] / [`Handle`] / [`CommandBus`] | A command that knows its aggregate and id, and a store-erased sender (`Handle<Order>` instead of `CqrsFramework<Order, ES>`); see [`command`] |
 //! | [`QueryHandle`] / [`ViewHandler`] | A store-erased read API whose `ask_after` waits until the projections it reads have handled a command (read-your-writes); cqrs-es views as subscriptions; see [`query`] and [`consistency`] |
 //! | [`Worker`] | Runs subscriptions and one due queue for steps, wait expiries and deadlines |
-//! | [`store::FlowStore`] | Backend SPI (`MemFlowStore`, `postgres-es-flow`) |
+//! | [`store::FlowStore`] | Backend SPI (`MemFlowStore`, `postgres-es-flow`), including the instance queries operator tooling reads |
 //! | `conformance` (feature) | The backend-author kit: one conformance suite every [`store::FlowStore`] must pass |
 //!
 //! Effects are at-least-once; commands sent with [`StepCtx::send`] or stamped with

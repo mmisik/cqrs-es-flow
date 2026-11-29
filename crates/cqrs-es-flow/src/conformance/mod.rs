@@ -99,6 +99,7 @@ pub mod deadlines;
 pub mod hints;
 pub mod operators;
 pub mod positions;
+pub mod queries;
 pub mod subscriptions;
 pub mod waits;
 pub mod workflows;
@@ -141,7 +142,7 @@ pub trait Harness: Send + Sync + 'static {
 
 /// Expands to one test function per conformance check, grouped in modules named after the
 /// area (`subscriptions::`, `workflows::`, `waits::`, `hints::`, `deadlines::`, `operators::`,
-/// `positions::`, `commands::`), so a failure names its scenario. See the [module docs](crate::conformance).
+/// `positions::`, `commands::`, `queries::`), so a failure names its scenario. See the [module docs](crate::conformance).
 ///
 /// ```ignore
 /// cqrs_es_flow::conformance_tests! {
@@ -250,6 +251,12 @@ macro_rules! conformance_tests {
                 a_command_with_several_events_dedupes_as_one,
                 commands_without_an_id_or_without_events_are_not_deduplicated,
                 concurrent_duplicate_commits_commit_exactly_once,
+            }
+            queries {
+                list_pages_newest_first_by_keyset_and_is_stable,
+                list_filters_by_workflow_status_and_time,
+                instance_view_reports_state_wake_kind_and_redacts_history,
+                instance_summary_counts_by_status_per_workflow,
             }
         }
     };
