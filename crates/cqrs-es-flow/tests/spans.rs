@@ -179,9 +179,8 @@ async fn custom_key_feeds_react_step_and_deadline_spans() {
         .unwrap();
     // `o1`: no metadata at all; its awaited event carries the configured key.
     w.orders.execute("o1", OrderCmd::Place).await.unwrap();
-    // `o2`: placed under both keys. `trace_id` is the configured one (the react span reads it);
-    // `correlation_id` seeds the instance's stored id, which the step spans carry regardless of
-    // the configured key.
+    // `o2`: placed under both keys. `trace_id` is the configured one: the react span reads it and
+    // the started instance stores it; `correlation_id` is just another metadata key.
     w.orders
         .execute_with_metadata(
             "o2",
@@ -231,11 +230,11 @@ async fn custom_key_feeds_react_step_and_deadline_spans() {
         reacts,
         vec![None, None, Some("t-2".to_owned()), Some("t-2".to_owned())]
     );
-    // Step spans: a Started run has only the stored id (o2), an event-woken run falls back to
-    // the waking event's `trace_id` (o1's WaitPay).
+    // Step spans: a Started run has only the stored id (o2, inherited under the configured key),
+    // an event-woken run falls back to the waking event's `trace_id` (o1's WaitPay).
     let begins = correlations(&spans, "flow.step", "Begin");
     assert_eq!(begins.len(), 2, "both instances should start: {spans:?}");
-    assert_eq!(begins, vec![None, Some("wrong".to_owned())]);
+    assert_eq!(begins, vec![None, Some("t-2".to_owned())]);
     let wait_pay = correlations(&spans, "flow.step", "WaitPay");
     assert_eq!(wait_pay, vec![Some("t-9".to_owned())], "{spans:?}");
     // Deadline spans: the payload of `o1` carries `trace_id`, the payload of `o2` does not.
@@ -246,6 +245,56 @@ async fn custom_key_feeds_react_step_and_deadline_spans() {
         "both deadlines should deliver: {spans:?}"
     );
     assert_eq!(deadlines, vec![None, Some("t-9".to_owned())]);
+}
+
+#[tokio::test]
+async fn a_custom_correlation_key_survives_every_hop() {
+    // Every test in this file installs a subscriber: spans hit first with none installed can
+    // leave their callsite cached as disabled for the tests running in parallel.
+    let collect = Arc::new(Collect::default());
+    let _guard = tracing::subscriber::set_default(Sub(Arc::clone(&collect)));
+
+    let w = World::new();
+    let rt = w
+        .builder()
+        .config(test_config().with_correlation_key("trace_id"))
+        .workflow(CheckoutWorkflow {
+            orders: Arc::clone(&w.orders),
+            window: chrono::Duration::minutes(30),
+        })
+        .starter(CheckoutStarter)
+        .build()
+        .unwrap();
+    w.orders
+        .execute_with_metadata(
+            "o1",
+            OrderCmd::Place,
+            HashMap::from([
+                ("trace_id".to_owned(), "t-1".to_owned()),
+                ("correlation_id".to_owned(), "other".to_owned()),
+            ]),
+        )
+        .await
+        .unwrap();
+    rt.run_once().await.unwrap();
+    // Hop 1: the starter's `Start::from_event` stores the value under the configured key.
+    assert_eq!(
+        w.only("checkout").meta.correlation_id.as_deref(),
+        Some("t-1")
+    );
+
+    w.payments.execute("pay-o1", Capture(10)).await.unwrap();
+    rt.run_once().await.unwrap();
+    // Hop 2: the step's command is stamped under the configured key, so the event it produced
+    // carries the id into the next reaction; the default key is not stamped.
+    let confirmed = w
+        .store
+        .log()
+        .into_iter()
+        .find(|e| e.event_type == "Confirmed")
+        .expect("the workflow confirmed the order");
+    assert_eq!(confirmed.metadata_str("trace_id"), Some("t-1"));
+    assert_eq!(confirmed.metadata_str("correlation_id"), None);
 }
 
 #[tokio::test]

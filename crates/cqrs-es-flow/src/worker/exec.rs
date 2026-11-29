@@ -577,10 +577,12 @@ impl Worker {
                         event_type = %event.event_type,
                         correlation_id = tracing::field::Empty,
                     );
-                    if let Some(id) = event.metadata_str(&cfg.correlation_key) {
+                    let correlation_id = event.metadata_str(&cfg.correlation_key);
+                    if let Some(id) = correlation_id {
                         span.record("correlation_id", id);
                     }
-                    let mut flow_tx = crate::tx::FlowTx::new(&mut *tx);
+                    let mut flow_tx = crate::tx::FlowTx::new(&mut *tx)
+                        .with_event_correlation(correlation_id.map(str::to_owned));
                     let call = guarded(
                         cfg.handler_timeout,
                         handler.handle(&mut flow_tx, event).instrument(span),
@@ -776,6 +778,7 @@ impl Worker {
                         .with_transition(meta.transitions)
                         .with_attempt(claim.attempt)
                         .with_correlation_id(meta.correlation_id.clone())
+                        .with_correlation_key(cfg.correlation_key.clone())
                         .with_lineage(meta.parent_id, meta.root_id);
                     let policy = workflow.retry();
                     if let Some(error) = claimed_too_often(&policy, claim.attempt, "step") {

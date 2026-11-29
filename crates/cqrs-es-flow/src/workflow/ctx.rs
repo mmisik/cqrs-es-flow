@@ -22,9 +22,14 @@ pub struct StepCtx {
     attempt: u32,
     now: DateTime<Utc>,
     correlation_id: Option<String>,
+    correlation_key: String,
     parent_id: Option<Uuid>,
     root_id: Option<Uuid>,
 }
+
+/// The metadata key a correlation id travels under unless
+/// [`WorkerConfig::correlation_key`](crate::worker::WorkerConfig::correlation_key) says otherwise.
+pub(crate) const DEFAULT_CORRELATION_KEY: &str = "correlation_id";
 
 impl StepCtx {
     /// A context for `instance_id` of workflow `workflow` at `step`. Used by the worker and tests.
@@ -42,6 +47,7 @@ impl StepCtx {
             attempt: 1,
             now,
             correlation_id: None,
+            correlation_key: DEFAULT_CORRELATION_KEY.to_owned(),
             parent_id: None,
             root_id: None,
         }
@@ -62,6 +68,14 @@ impl StepCtx {
     /// Sets the correlation id.
     pub fn with_correlation_id(mut self, correlation_id: Option<String>) -> Self {
         self.correlation_id = correlation_id;
+        self
+    }
+
+    /// Sets the metadata key the correlation id is stamped under on the step's commands
+    /// (default `"correlation_id"`). The worker sets it from
+    /// [`WorkerConfig::correlation_key`](crate::worker::WorkerConfig::correlation_key).
+    pub fn with_correlation_key(mut self, correlation_key: impl Into<String>) -> Self {
+        self.correlation_key = correlation_key.into();
         self
     }
 
@@ -151,7 +165,7 @@ impl StepCtx {
             ("flow.step".to_owned(), self.step.clone()),
         ]);
         if let Some(c) = &self.correlation_id {
-            m.insert("correlation_id".to_owned(), c.clone());
+            m.insert(self.correlation_key.clone(), c.clone());
         }
         m
     }
@@ -289,5 +303,21 @@ mod tests {
         assert_eq!(a.command_id(), b.command_id());
         assert_ne!(a.command_id(), c.command_id());
         assert_ne!(a.command_id(), a.command_id_for(1));
+    }
+
+    #[test]
+    fn the_correlation_id_is_stamped_under_the_configured_key() {
+        let ctx = StepCtx::new("s", Uuid::new_v4(), "A", Utc::now())
+            .with_correlation_id(Some("c-1".to_owned()));
+        assert_eq!(
+            ctx.command_metadata()
+                .get("correlation_id")
+                .map(String::as_str),
+            Some("c-1")
+        );
+        let keyed = ctx.with_correlation_key("trace_id");
+        let m = keyed.command_metadata_for(2);
+        assert_eq!(m.get("trace_id").map(String::as_str), Some("c-1"));
+        assert!(!m.contains_key("correlation_id"));
     }
 }

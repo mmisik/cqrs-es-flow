@@ -29,6 +29,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+pub(crate) use ctx::DEFAULT_CORRELATION_KEY;
 pub use ctx::{NthCommand, StepCtx, WORKFLOW_ID_NAMESPACE};
 pub use graph::{StepNode, WorkflowGraph};
 pub use next::{AwaitSpec, Awaits, Next, Sleeps, Transition};

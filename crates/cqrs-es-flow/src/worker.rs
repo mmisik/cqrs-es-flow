@@ -119,9 +119,14 @@ pub struct WorkerConfig {
     /// the triggering event's metadata on `flow.react` (and on `flow.step`, when the instance has
     /// no stored correlation id) and the deadline payload's top-level object on `flow.deadline`.
     /// Only the value under this one key is recorded, and only when it is a string; payloads and
-    /// other metadata are never logged. The stored correlation id a workflow was spawned with
-    /// ([`Start::correlated`](crate::workflow::Start::correlated), or the starting event's
-    /// `correlation_id` metadata) is independent of this setting. Default: `"correlation_id"`.
+    /// other metadata are never logged.
+    ///
+    /// The same key carries the correlation id through workflows: a start built with
+    /// [`Start::from_event`](crate::workflow::Start::from_event) and spawned by the worker stores
+    /// the triggering event's value under this key, and [`StepCtx`] stamps the
+    /// stored id onto the step's commands under this key, so the events they produce carry it
+    /// for the next hop. [`Start::correlated`](crate::workflow::Start::correlated) sets the stored
+    /// id explicitly. Default: `"correlation_id"`.
     pub correlation_key: String,
 }
 
@@ -137,7 +142,7 @@ impl Default for WorkerConfig {
             lease: Duration::from_secs(300),
             step_timeout: Duration::from_secs(150),
             poll_interval: Duration::from_millis(500),
-            correlation_key: "correlation_id".to_owned(),
+            correlation_key: crate::workflow::DEFAULT_CORRELATION_KEY.to_owned(),
         }
     }
 }
