@@ -126,8 +126,9 @@ CI runs 13 through 17.
   Postgres: the capture trigger's command ledger (`flow_commands`, on by default). So a command
   to an aggregate takes effect once even if the step runs twice. **External side effects**
   (emails, HTTP, payments) are not covered: use `StepCtx::command_id()` as their idempotency key.
-  The contract has edges (a repeat the aggregate rejects is a domain error, not a duplicate); read
-  [the contract](crates/cqrs-es-flow/README.md#idempotency-contract) before relying on it.
+  A strict aggregate that rejects a replay says so with `AlreadyDone` in its error, and such a
+  rejection satisfies the send like a duplicate; a rejection without the marker stays a domain
+  error. Read [the contract](crates/cqrs-es-flow/README.md#idempotency-contract) before relying on it.
 
 ## Operating constraints
 

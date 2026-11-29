@@ -35,7 +35,10 @@
 //!    id, no write id), so moving a step from one to the other changes no command id.
 //!
 //! A path that stamps a command id reports a repeat as [`Executed::Duplicate`], as
-//! [`execute_command`](crate::execute_command) does (see [`crate::idempotency`]).
+//! [`execute_command`](crate::execute_command) does (see [`crate::idempotency`]): either a
+//! refused commit whose command id was already committed, or the aggregate's own
+//! [`AlreadyDone`](crate::AlreadyDone) rejection. A send without a command id is never
+//! classified: its domain errors come back as they are.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -188,7 +191,9 @@ impl<A: Aggregate + 'static> Handle<A> {
     /// Sends a plain command to `aggregate_id`.
     ///
     /// No `flow.command_id` is added, so the send is not deduplicated and
-    /// [`Sent::executed`] is always [`Executed::Applied`].
+    /// [`Sent::executed`] is always [`Executed::Applied`]. Domain errors come back unchanged —
+    /// including an [`AlreadyDone`](crate::AlreadyDone) rejection, which only the stamped sends
+    /// classify.
     pub async fn send_to(
         &self,
         aggregate_id: &str,
@@ -208,13 +213,18 @@ impl<A: Aggregate + 'static> Handle<A> {
     /// Like [`send_to`](Self::send_to), stamped with `flow.command_id = command_id`: an
     /// idempotency key, for example an HTTP `Idempotency-Key` header that the application maps to
     /// a UUID. A repeat is reported as [`Executed::Duplicate`] (this needs an event store that
-    /// deduplicates by command id, see [`crate::idempotency`]).
+    /// deduplicates by command id, see [`crate::idempotency`]); so is an
+    /// [`AlreadyDone`](crate::AlreadyDone) rejection by the aggregate, which makes a retried
+    /// request with the same key succeed once its effect is in place.
     pub async fn send_to_with_id(
         &self,
         aggregate_id: &str,
         command: A::Command,
         command_id: Uuid,
-    ) -> Result<Sent, AggregateError<A::Error>> {
+    ) -> Result<Sent, AggregateError<A::Error>>
+    where
+        A::Error: 'static,
+    {
         let write = Uuid::new_v4();
         let flow = HashMap::from([
             (COMMAND_ID_KEY.to_owned(), command_id.to_string()),
@@ -225,13 +235,17 @@ impl<A: Aggregate + 'static> Handle<A> {
     }
 
     /// Sends with flow's metadata `flow` (which carries a command id) merged over the hook's,
-    /// and maps a duplicate commit to [`Executed::Duplicate`].
+    /// and maps a duplicate commit, or an [`AlreadyDone`](crate::AlreadyDone) rejection, to
+    /// [`Executed::Duplicate`].
     pub(crate) async fn send_stamped(
         &self,
         aggregate_id: &str,
         command: A::Command,
         flow: HashMap<String, String>,
-    ) -> Result<Executed, AggregateError<A::Error>> {
+    ) -> Result<Executed, AggregateError<A::Error>>
+    where
+        A::Error: 'static,
+    {
         debug_assert!(
             flow.contains_key(COMMAND_ID_KEY),
             "commands sent without `{COMMAND_ID_KEY}` cannot be deduplicated"
@@ -279,7 +293,10 @@ where
         &self,
         command: A::Command,
         command_id: Uuid,
-    ) -> Result<Sent, AggregateError<A::Error>> {
+    ) -> Result<Sent, AggregateError<A::Error>>
+    where
+        A::Error: 'static,
+    {
         let id = command.aggregate_id();
         self.send_to_with_id(&id, command, command_id).await
     }

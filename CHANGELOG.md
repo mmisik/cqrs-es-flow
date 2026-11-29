@@ -11,6 +11,29 @@ and share a version.
 
 ### Added
 
+* **"Already done" rejections** (`cqrs_es_flow::AlreadyDone`, `is_already_done`): an aggregate
+  can mark the rejections that mean "the command's effect already happened" — a replayed strict
+  command after a crash, a create command for an instance some other send already made — by
+  putting the `AlreadyDone` marker in its error's source chain (as the error, or under a variant
+  via `#[from]` / `#[source]`; `is_already_done(&AggregateError<E>)` walks the `UserError`
+  chain, `is_duplicate_command`'s counterpart on the domain side). Every send stamped with
+  `flow.command_id` (`StepCtx::send` / `send_to` / `nth` / `execute` / `execute_for`,
+  `execute_command`, `Handle::send_with_id` / `send_to_with_id`, and through them
+  `CommandDeadline`) classifies such a rejection as `Executed::Duplicate`, so a ledger duplicate
+  and an aggregate "already done" are one outcome to the step author: the step proceeds, records
+  no failure, and the workflow completes (nothing is woken or re-delivered — as with a duplicate
+  today). `CommandDeadline` reports it as `Outcome::Applied` where it previously answered
+  `Stale`. Unmarked rejections are untouched: a genuine rejection ("out of stock") stays
+  `StepError::Fatal`. The stamped send paths now require `A::Error: 'static` (every aggregate
+  error in practice already is); plain `Handle::send` / `send_to` return domain errors
+  unchanged. The decision — classification, not a replay predicate at the call site, and a
+  marker value in the error chain rather than a trait (which would have forced an
+  `A::Error: AlreadyDone` impl on every aggregate error) — is recorded in the `idempotency`
+  module docs and a new "Already-done rejections" section of `docs/notes/runtime.md`. New tests:
+  `crates/cqrs-es-flow/tests/already_done.rs` (crash-replay of a strict transition and create
+  command, a genuine rejection still fatal, the ledger-duplicate path composing) and
+  `crates/postgres-es-flow/tests/already_done.rs` through the real `Worker` on Postgres.
+
 * `#[domain_event(version = ..)]` also accepts a path to a `&'static str` constant
   (`version = schema_version::CANONICAL_EVENT_VERSION`), on the type and on variants. The path is
   emitted verbatim into the generated `let version: &'static str = ..;`, so it resolves in the
@@ -31,6 +54,14 @@ and share a version.
   duplicate across the wrapper.
 
 ### Fixed
+
+* **A replayed strict command no longer fails the workflow.** A workflow step that crashed after
+  its command took effect used to die on the replay: the aggregate rejected the repeat ("already
+  confirmed", "already exists"), and `From<AggregateError<E>> for StepError` made that
+  `StepError::Fatal` — a crash-recovery replay looked like a real failure, and an operator
+  restart (fresh command id, so the command ledger could not recognise the repeat) failed the
+  instance the same way. The aggregate now marks such rejections with `AlreadyDone` and the
+  stamped sends satisfy them; see the Added entry above. Genuine rejections are still fatal.
 
 * **Panic containment now covers every call into user code.** Event-handler calls (and their
   `filter()`, computed per batch), the wait matcher's `wake_waits`, workflow steps (state decode,

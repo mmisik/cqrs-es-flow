@@ -263,8 +263,11 @@ pub trait DeadlineOwner: Send + Sync + 'static {
 /// rejection is treated as [`Outcome::Stale`] (the aggregate decided it no longer applies);
 /// conflicts and infrastructure errors are retried. A redelivery of a generation and round whose
 /// command already committed is refused by the event store (see [`crate::idempotency`]) and reported as
-/// [`Outcome::Applied`]; this needs a store that deduplicates by `flow.command_id`
-/// (`MemEventStore`, or Postgres with the capture trigger's `dedupe_commands` option).
+/// [`Outcome::Applied`]; the same applies to an [`AlreadyDone`](crate::AlreadyDone) rejection,
+/// the aggregate's own "the effect already happened" — both mean the delivery is satisfied. This
+/// needs a store that deduplicates by `flow.command_id` (`MemEventStore`, or Postgres with the
+/// capture trigger's `dedupe_commands` option); the classification itself is the sender's and
+/// works on every store.
 pub struct CommandDeadline<A, D, F>
 where
     A: Aggregate,
@@ -313,7 +316,7 @@ impl<A, D, F> DeadlineOwner for CommandDeadline<A, D, F>
 where
     A: Aggregate + 'static,
     A::Command: Send,
-    A::Error: Send,
+    A::Error: Send + 'static,
     D: Deadline,
     F: Fn(&Elapsed<D>) -> A::Command + Send + Sync + 'static,
 {
@@ -331,7 +334,8 @@ where
             .send_stamped(&deadline.key.owner_id, command, metadata)
             .await
         {
-            // A duplicate means an earlier delivery of this generation and round already committed.
+            // Applied or a duplicate: an earlier delivery of this generation and round already
+            // committed, or the aggregate says the effect already happened.
             Ok(Executed::Applied | Executed::Duplicate) => Ok(Outcome::Applied),
             Err(cqrs_es::AggregateError::UserError(_)) => Ok(Outcome::Stale),
             Err(other) => Err(DeliveryError::Transient(other.to_string())),

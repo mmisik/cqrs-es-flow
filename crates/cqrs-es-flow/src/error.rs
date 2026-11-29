@@ -129,6 +129,14 @@ impl StepError {
 
     /// Maps a cqrs-es command error: a domain rejection is fatal, a concurrency conflict or
     /// infrastructure failure is transient.
+    ///
+    /// An [`AlreadyDone`](crate::idempotency::AlreadyDone) rejection never reaches this from a
+    /// stamped send — [`StepCtx::send`](crate::workflow::StepCtx::send),
+    /// [`StepCtx::execute`](crate::workflow::StepCtx::execute) and the other command-id paths
+    /// classify it to [`Executed::Duplicate`](crate::Executed::Duplicate) first, so the step
+    /// proceeds instead of failing. From an unstamped
+    /// [`Handle::send`](crate::Handle::send) it arrives like any other `UserError`; an
+    /// application decides there whether "already done" is a success.
     pub fn from_aggregate<E: StdError>(err: AggregateError<E>) -> Self {
         match err {
             AggregateError::UserError(e) => Self::fatal(e),
@@ -139,7 +147,12 @@ impl StepError {
 
 impl<E: StdError> From<AggregateError<E>> for StepError {
     /// Like [`StepError::from_aggregate`]: lets a step write `ctx.send(&handle, cmd).await?`.
-    /// A domain rejection becomes [`StepError::Fatal`].
+    /// A domain rejection becomes [`StepError::Fatal`]. The stamped sends
+    /// ([`StepCtx::send`](crate::workflow::StepCtx::send),
+    /// [`StepCtx::execute`](crate::workflow::StepCtx::execute)) classify ledger
+    /// duplicates and [`AlreadyDone`](crate::idempotency::AlreadyDone) rejections to
+    /// [`Executed::Duplicate`](crate::Executed::Duplicate) first, so what lands here is a
+    /// genuine rejection.
     fn from(err: AggregateError<E>) -> Self {
         Self::from_aggregate(err)
     }

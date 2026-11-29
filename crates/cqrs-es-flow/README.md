@@ -403,10 +403,21 @@ effect:
    whose message contains `flow_duplicate_command`. `is_duplicate_command(&err)` recognises it;
    `execute_command` / `StepCtx::send` / `StepCtx::execute` turn it into `Executed::Duplicate`, and
    `CommandDeadline` into `Outcome::Applied`. A custom store opts in by returning such an error.
+4. The **aggregate** can say the same thing for the repeats the ledger cannot see (the first
+   effect came from some other send — an HTTP handler, a workflow restarted under a fresh
+   command id): it rejects the command with `AlreadyDone` in the error's source chain, as the
+   error or under a variant via `#[from]` / `#[source]`. `is_already_done(&err)` recognises it,
+   and the same stamped sends classify it as `Executed::Duplicate` (`CommandDeadline`:
+   `Outcome::Applied`) — a replayed strict command satisfies the step instead of failing the
+   workflow. A rejection without the marker is a genuine rejection and stays fatal, so mark
+   only the "the effect already happened" rejections; or keep the commands steps send
+   idempotent by state (a repeated `Confirm` on a confirmed order is a no-op), as the checkout
+   example does — the ledger then catches the repeat.
 
 What is deduplicated: commands that carry `flow.command_id` **and produced events**, per
 aggregate instance (the same id sent to two aggregates is two commands). Several events from one
-command are one entry.
+command are one entry. Classified as already done: `UserError` rejections whose chain carries
+`AlreadyDone`, whatever the ledger saw.
 
 What is not:
 
@@ -415,15 +426,15 @@ What is not:
   `Elapsed::command_id`) as the idempotency key. Event handlers' *transactional* writes
   (`PgTx`) are exactly-once because they commit with the checkpoint.
 * Commands sent **without** the metadata, or through a store that does not implement the
-  contract (stock `postgres-es` without the trigger option, cqrs-es `MemStore`).
+  contract (stock `postgres-es` without the trigger option, cqrs-es `MemStore`). Plain
+  `Handle::send` / `send_to` are unstamped on purpose: their domain errors come back unchanged,
+  including an `AlreadyDone` rejection.
 * Commands that produced **no events** the first time: nothing was recorded, so the repeat runs
   normally (and, being a repeat of a no-op, is harmless unless the aggregate state changed
   in between).
-* A repeat the aggregate **rejects** (domain error, because the first run changed its state) is
-  reported as the domain error, not as a duplicate: `CommandDeadline` maps it to `Stale`.
-  Steps should treat the aggregate's "already done" rejection like any other `UserError`; better,
-  make the commands that steps send idempotent by state (a repeated `Confirm` on a confirmed order
-  is a no-op), as the checkout example does.
+* A repeat the aggregate **rejects without the marker** is reported as the domain error, not as
+  a duplicate: `CommandDeadline` maps it to `Stale`, a step's `?` makes it
+  `StepError::Fatal`. That is the point — "out of stock" is data, not a replay.
 * Commits made before the ledger was installed (no backfill).
 
 An **outbox** (writing the intent to send a command in the workflow's own transaction and having a
