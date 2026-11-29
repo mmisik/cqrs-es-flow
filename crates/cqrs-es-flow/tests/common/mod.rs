@@ -449,10 +449,14 @@ pub fn bump(c: &AtomicU32) -> u32 {
 
 // ---- handlers ---------------------------------------------------------------------------------
 
-/// Records every `Order` event it sees; fails on aggregate ids in `fail_on` while `failing`.
+/// Records every `Order` event it sees; fails on aggregate ids in `fail_on`, panics on those in
+/// `panic_on` (its payload lands in no record: the worker turns it into `handler panicked`), and
+/// panics in `filter` while `panic_filter` is set.
 pub struct Recorder {
     pub seen: Arc<Mutex<Vec<String>>>,
     pub fail_on: Arc<Mutex<Option<String>>>,
+    pub panic_on: Arc<Mutex<Option<String>>>,
+    pub panic_filter: Arc<Mutex<bool>>,
 }
 
 impl Recorder {
@@ -460,6 +464,8 @@ impl Recorder {
         Self {
             seen: Arc::default(),
             fail_on: Arc::default(),
+            panic_on: Arc::default(),
+            panic_filter: Arc::default(),
         }
     }
 }
@@ -468,12 +474,18 @@ impl EventHandler for Recorder {
     const NAME: &'static str = "recorder";
 
     fn filter(&self) -> Filter {
+        if *self.panic_filter.lock().unwrap() {
+            panic!("filter secret-token-12345");
+        }
         Filter::aggregate::<Order>().events(["Placed"])
     }
 
     async fn handle(&self, _: &mut FlowTx<'_>, event: &LogEvent) -> Result<(), EventHandlerError> {
         if self.fail_on.lock().unwrap().as_deref() == Some(event.aggregate_id.as_str()) {
             return Err(EventHandlerError::other(OrderError("boom")));
+        }
+        if self.panic_on.lock().unwrap().as_deref() == Some(event.aggregate_id.as_str()) {
+            panic!("handler secret-token-12345");
         }
         // Idempotent like a real handler: an event is re-delivered after a rollback.
         let mut seen = self.seen.lock().unwrap();

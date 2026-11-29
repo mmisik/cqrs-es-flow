@@ -17,6 +17,23 @@ and share a version.
   event type's module; literals and paths mix, and variants that share one version still collapse
   to a single `let`. Anything else than a string literal or a path is rejected at the attribute.
 
+### Fixed
+
+* **Panic containment now covers every call into user code.** Event-handler calls (and their
+  `filter()`, computed per batch), the wait matcher's `wake_waits`, workflow steps (state decode,
+  result encoding and the upcasting of awaited events included) and deadline deliveries all run
+  inside a catch-unwind guard bounded by the usual timeout. A panic records the same retryable
+  failure an ordinary error would (`handler panicked`, `handler filter panicked`, `step panicked`,
+  `delivery panicked`), rolls the batch back, commits the prefix, keeps the lease bookkeeping, and
+  never ends the worker or poisons the batch; payloads are dropped unread. Previously a panicking
+  `filter()` or a panicking registered upcaster panicked a worker task: a filter panic ended the
+  whole `run` (the subscription loop task dies and cancels the rest), and an upcaster panic failed
+  its due item without any record until the lease expired. A panicking handler or wait matcher now
+  also issues `cancel_in_flight` like a timeout (its dropped future can leave a statement running
+  server-side), and a due-item task that still panics (a worker or store bug) is logged with
+  `warn!` instead of being silently joined. Worker-loop and store panics still end `run` with
+  `FlowError::Invalid`, unchanged: that is a bug in the worker, not user input.
+
 ## [0.1.0]
 
 First release. Targets cqrs-es 0.5 and postgres-es 0.5, Rust 1.88, PostgreSQL 13 or later.

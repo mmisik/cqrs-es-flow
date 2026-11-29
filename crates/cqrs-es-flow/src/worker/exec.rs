@@ -75,8 +75,9 @@ struct EventFailure {
     /// Index of the failing event in the batch.
     index: usize,
     error: String,
-    /// The call hit `handler_timeout` (a statement may still be running).
-    timed_out: bool,
+    /// The call was cut off mid-flight (timeout, or a panic unwound it): its future was
+    /// dropped, which does not stop a statement the backend may still be running.
+    stalled: bool,
 }
 
 impl EventFailure {
@@ -84,7 +85,17 @@ impl EventFailure {
         Self {
             index,
             error,
-            timed_out: false,
+            stalled: false,
+        }
+    }
+
+    /// A panic in user code (`what` names the unit: the handler, the wait matcher, the
+    /// filter). The payload is dropped unread: it may hold sensitive data.
+    fn panicked(index: usize, what: &str) -> Self {
+        Self {
+            index,
+            error: format!("{what} panicked"),
+            stalled: true,
         }
     }
 }
@@ -331,7 +342,13 @@ impl Worker {
         let permits = Arc::new(Semaphore::new(slots));
         let mut in_flight: JoinSet<()> = JoinSet::new();
         while !shutdown.is_cancelled() {
-            while in_flight.try_join_next().is_some() {}
+            while let Some(joined) = in_flight.try_join_next() {
+                if let Err(error) = joined {
+                    // Every user call in `run_item` is guarded; a panic here is a worker or
+                    // store bug. The item's lease expires and a later claim decides.
+                    warn!(%error, "due item task panicked; its lease will expire");
+                }
+            }
             let free = permits.available_permits().min(cfg.due_batch.max(1));
             let mut claimed = 0;
             if free > 0 {
@@ -367,13 +384,16 @@ impl Worker {
             }
         }
         // Let in-flight items finish (they are bounded by `step_timeout`).
-        while in_flight.join_next().await.is_some() {}
+        while let Some(joined) = in_flight.join_next().await {
+            if let Err(error) = joined {
+                warn!(%error, "due item task panicked while finishing");
+            }
+        }
     }
 
     async fn process_batch(&self, sub: &Subscription) -> Result<BatchOutcome, FlowError> {
         let cfg = &self.inner.config;
         let store = &self.inner.store;
-        let filter = sub.handler.as_ref().map(|r| r.filter());
         let batch = cfg.subscription_batch.max(1);
         let mut pass = Pass::Normal;
         let mut handled_total = 0usize;
@@ -416,6 +436,34 @@ impl Worker {
                         handled: handled_total,
                     });
                 }
+                // The filter is user code like the handler itself: a panic is charged to the
+                // first event of the batch, exactly like a failed handler call.
+                let filter = match sub.handler.as_ref() {
+                    None => None,
+                    Some(handler) => {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handler.filter()
+                        })) {
+                            Ok(filter) => Some(filter),
+                            Err(_payload) => {
+                                let at = tx.checkpoint();
+                                release(tx).await;
+                                metrics::counter!(
+                                    metric::HANDLER_FAILURES,
+                                    "subscription" => sub.name
+                                )
+                                .increment(1);
+                                let kind = self
+                                    .fail_subscription(sub, at, "handler filter panicked")
+                                    .await?;
+                                return Ok(BatchOutcome {
+                                    kind,
+                                    handled: handled_total,
+                                });
+                            }
+                        }
+                    }
+                };
                 // Per-event limits and the batch budget live in `handle_events`. The transaction
                 // is told the per-call limit first so a backend can bound its statements too.
                 tx.limit_handler_calls(cfg.handler_timeout).await?;
@@ -465,10 +513,10 @@ impl Worker {
                         });
                     }
                     Err(failure) => {
-                        // A call that timed out left its future dropped, not its statement
-                        // stopped: ask the backend to cancel it, or the rollback below queues
-                        // behind it and the checkpoint lock and xid stay held.
-                        if failure.timed_out {
+                        // A call that timed out or panicked left its future dropped, not its
+                        // statement stopped: ask the backend to cancel it, or the rollback
+                        // below queues behind it and the checkpoint lock and xid stay held.
+                        if failure.stalled {
                             tx.cancel_in_flight().await;
                         }
                         // Roll back, then commit the events before the failing one separately
@@ -541,10 +589,7 @@ impl Worker {
                             return Err(EventFailure::new(index, e.to_string()));
                         }
                         Guarded::TimedOut => return Err(self.timed_out(index)),
-                        // The payload is dropped unread: it may hold sensitive data.
-                        Guarded::Panicked => {
-                            return Err(EventFailure::new(index, "handler panicked".to_owned()));
-                        }
+                        Guarded::Panicked => return Err(EventFailure::panicked(index, "handler")),
                     }
                 }
             } else {
@@ -553,7 +598,7 @@ impl Worker {
                     Guarded::Done(Err(e)) => return Err(EventFailure::new(index, e.to_string())),
                     Guarded::TimedOut => return Err(self.timed_out(index)),
                     Guarded::Panicked => {
-                        return Err(EventFailure::new(index, "wait matcher panicked".to_owned()));
+                        return Err(EventFailure::panicked(index, "wait matcher"));
                     }
                 }
             }
@@ -577,7 +622,7 @@ impl Worker {
                 "handler timed out after {:?}",
                 self.inner.config.handler_timeout
             ),
-            timed_out: true,
+            stalled: true,
         }
     }
 
@@ -717,12 +762,19 @@ impl Worker {
                         .with_correlation_id(meta.correlation_id.clone())
                         .with_lineage(meta.parent_id, meta.root_id);
                     let policy = workflow.retry();
-                    let wake = self.upcast_wake(wake.clone());
                     if let Some(error) = claimed_too_often(&policy, claim.attempt, "step") {
                         warn!(attempt = claim.attempt, "{error}");
                         StepRecord::Failed { error }
                     } else {
-                        let run = workflow.run_step(&ctx, &meta.step, record.state.clone(), wake);
+                        // Upcasting the awaited event is user code (the registered
+                        // upcasters): it runs under the same guard as the step, so its panic
+                        // is a retryable failure of this attempt.
+                        let run = async {
+                            let wake = self.upcast_wake(wake);
+                            workflow
+                                .run_step(&ctx, &meta.step, record.state.clone(), wake)
+                                .await
+                        };
                         match guarded(cfg.step_timeout, run).await {
                             Guarded::Done(Ok(step_record)) => step_record,
                             Guarded::Done(Err(StepError::Fatal { message })) => {

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::*;
+use cqrs_es::persist::{EventUpcaster, SerializedEvent};
 use cqrs_es_flow::store::{FlowStore, WorkflowStatus};
 
 fn checkout(w: &World) -> CheckoutWorkflow {
@@ -525,6 +526,61 @@ async fn a_step_that_keeps_panicking_eventually_fails() {
     assert_eq!(inst.meta.last_error.as_deref(), Some("step panicked"));
 }
 
+/// Panics while `armed`, for the event type the checkout workflow awaits.
+struct PanickyUpcaster {
+    armed: Arc<AtomicBool>,
+}
+
+impl EventUpcaster for PanickyUpcaster {
+    fn can_upcast(&self, event_type: &str, _: &str) -> bool {
+        event_type == "Captured" && self.armed.load(Ordering::SeqCst)
+    }
+
+    fn upcast(&self, _: SerializedEvent) -> SerializedEvent {
+        panic!("upcaster secret-token-12345");
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_upcaster_fails_only_the_waiting_attempt() {
+    let w = World::new();
+    let armed = Arc::new(AtomicBool::new(true));
+    let rt = w
+        .builder()
+        .upcasters(vec![Box::new(PanickyUpcaster {
+            armed: Arc::clone(&armed),
+        })])
+        .workflow(checkout(&w))
+        .starter(CheckoutStarter)
+        .build()
+        .unwrap();
+    w.place("o1").await;
+    rt.run_once().await.unwrap();
+    assert_eq!(w.only("checkout").meta.step, "WaitPay");
+
+    // The captured-payment wake passes through the upcasters on its way into the step: the
+    // panic is a retryable failure of this attempt, not a dead worker.
+    w.payments.execute("pay-o1", Capture(10)).await.unwrap();
+    rt.run_once().await.unwrap();
+    let inst = w.only("checkout");
+    assert_eq!(
+        inst.meta.status,
+        WorkflowStatus::Ready,
+        "the attempt failed, a retry is scheduled"
+    );
+    assert_eq!(inst.meta.last_error.as_deref(), Some("step panicked"));
+    assert!(!format!("{inst:?}").contains("secret-token"));
+    assert_eq!(w.order_events("o1"), ["Placed"], "the step never ran");
+
+    // Disarmed, the next attempt wakes on the same stored wake and confirms exactly once.
+    armed.store(false, Ordering::SeqCst);
+    w.clock.advance(Duration::from_secs(3600));
+    rt.run_once().await.unwrap();
+    let inst = w.only("checkout");
+    assert_eq!(inst.meta.status, WorkflowStatus::Completed);
+    assert_eq!(w.order_events("o1"), ["Placed", "Confirmed"]);
+}
+
 // ---- subscriptions --------------------------------------------------------------------------
 
 #[tokio::test]
@@ -594,6 +650,128 @@ async fn a_failing_handler_never_skips_an_event_and_parks_after_the_policy() {
         ["o1"],
         "parked: o3 is not processed past o2"
     );
+}
+
+#[tokio::test]
+async fn a_panicking_handler_rolls_back_parks_and_never_skips_an_event() {
+    let w = World::new();
+    let recorder = Recorder::new();
+    let seen = Arc::clone(&recorder.seen);
+    let panic_on = Arc::clone(&recorder.panic_on);
+    *panic_on.lock().unwrap() = Some("o2".into());
+    // The probe workflow is healthy: while the recorder subscription backs off and parks, the
+    // rest of the worker must keep running.
+    let rt = w
+        .builder()
+        .workflow(ProbeWorkflow::new(script(|_, _| Behavior::Done)))
+        .starter(ProbeStarter)
+        .event_handler(recorder)
+        .build()
+        .unwrap();
+    for id in ["o1", "o2", "o3"] {
+        w.place(id).await;
+    }
+    let t0 = w.clock.now();
+    let log = w.store.log();
+
+    // The pass itself survives: a panic is a failure of one event, not of the worker.
+    let report = rt.run_once().await.unwrap();
+    assert_eq!(report.steps_run, 3, "the due queue is not poisoned");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["o1"],
+        "events before the panic are committed"
+    );
+    let info = w.store.subscription("recorder").await.unwrap().unwrap();
+    assert_eq!(info.position, log[0].position, "checkpoint stops before o2");
+    assert_eq!(info.attempts, 1);
+    assert!(!info.parked);
+    assert_eq!(info.retry_at, Some(t0 + chrono::Duration::seconds(10)));
+    assert_eq!(
+        info.last_error.as_deref(),
+        Some("handler panicked"),
+        "the panic payload lands in no record"
+    );
+
+    // The panicking event is retried with backoff, never skipped, and parks the subscription
+    // once the policy is spent.
+    rt.run_once().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["o1"], "backing off");
+    w.clock.advance(Duration::from_secs(10));
+    rt.run_once().await.unwrap();
+    w.clock.advance(Duration::from_secs(20));
+    let report = rt.run_once().await.unwrap();
+    assert_eq!(report.parked, ["recorder"]);
+    assert_eq!(*seen.lock().unwrap(), ["o1"]);
+
+    // While parked, other work still proceeds: a new order spawns a probe and completes it.
+    w.place("o4").await;
+    let report = rt.run_once().await.unwrap();
+    assert_eq!(report.events_handled, 1, "only the healthy starter ran");
+    assert_eq!(report.steps_run, 1);
+    let probes = w.instances("probe");
+    assert_eq!(probes.len(), 4);
+    assert!(
+        probes
+            .iter()
+            .all(|r| r.meta.status == WorkflowStatus::Completed)
+    );
+
+    // Once the handler stops panicking and the subscription is resumed, nothing was skipped:
+    // each event was delivered exactly once, in order.
+    *panic_on.lock().unwrap() = None;
+    rt.run_once().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["o1"], "still parked until resumed");
+    rt.control().resume_subscription("recorder").await.unwrap();
+    let report = rt.run_once().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["o1", "o2", "o3", "o4"]);
+    assert_eq!(report.events_handled, 3);
+    let info = w.store.subscription("recorder").await.unwrap().unwrap();
+    assert!(!info.parked);
+    assert_eq!(info.attempts, 0);
+}
+
+#[tokio::test]
+async fn a_panicking_handler_filter_is_charged_like_a_failed_call() {
+    let w = World::new();
+    let recorder = Recorder::new();
+    let seen = Arc::clone(&recorder.seen);
+    let panic_filter = Arc::clone(&recorder.panic_filter);
+    *panic_filter.lock().unwrap() = true;
+    let rt = w.builder().event_handler(recorder).build().unwrap();
+    w.place("o1").await;
+    let t0 = w.clock.now();
+
+    // The filter is user code like the handler: its panic is a failure of the first event,
+    // not of the worker.
+    let report = rt.run_once().await.unwrap();
+    assert_eq!(report.events_handled, 0, "no handler call was made");
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+    let info = w.store.subscription("recorder").await.unwrap().unwrap();
+    assert_eq!(info.position, cqrs_es_flow::LogPosition::START);
+    assert_eq!(info.attempts, 1);
+    assert!(!info.parked);
+    assert_eq!(info.retry_at, Some(t0 + chrono::Duration::seconds(10)));
+    assert_eq!(info.last_error.as_deref(), Some("handler filter panicked"));
+
+    // Backoff, then the policy parks it.
+    w.clock.advance(Duration::from_secs(10));
+    rt.run_once().await.unwrap();
+    w.clock.advance(Duration::from_secs(20));
+    let report = rt.run_once().await.unwrap();
+    assert_eq!(report.parked, ["recorder"]);
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+
+    // Recovery: the filter stops panicking, the operator resumes, the event is delivered.
+    *panic_filter.lock().unwrap() = false;
+    rt.run_once().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new(), "still parked");
+    rt.control().resume_subscription("recorder").await.unwrap();
+    rt.run_once().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["o1"]);
+    let info = w.store.subscription("recorder").await.unwrap().unwrap();
+    assert!(!info.parked);
+    assert_eq!(info.attempts, 0);
 }
 
 #[tokio::test]
