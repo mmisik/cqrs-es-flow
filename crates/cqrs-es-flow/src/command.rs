@@ -8,6 +8,12 @@
 //! * [`Handle`] is a cloneable sender for one aggregate type that hides the event store type
 //!   (`CqrsFramework<A, ES>` becomes `Handle<A>`), so a workflow or an HTTP handler can hold one
 //!   without being generic.
+//! * [`Dispatch`] is the boundary [`Handle`] sends through: [`CqrsFramework`] implements it, and
+//!   a wrapper — telemetry over every command, or a fake — implements it too and plugs in with
+//!   [`Handle::from_dispatch`], between the handle and the framework. Observation belongs at this
+//!   boundary, never inside an event store: a store backend stays telemetry-free, wrappers
+//!   compose (`Handle` → wrapper → framework), and a send is observed whether or not the store
+//!   ends up deduplicating it.
 //! * [`CommandBus`] is an optional registry of handles, one per aggregate type, for code that
 //!   wants to send by command type alone. [`Handle`] is the path that is checked at compile time;
 //!   the bus checks at the first send.
@@ -73,8 +79,24 @@ pub trait Command: Send + 'static {
 
 /// Executes commands for aggregate `A`.
 ///
-/// Implemented for every `CqrsFramework<A, ES>`, so a [`Handle`] hides the event store type.
-/// Implement it by hand for fakes (see `testing::RecordingDispatch`, feature `testing`).
+/// The dispatch boundary a [`Handle`] sends through: object-safe (a `BoxFuture`, no generics in
+/// the method) and store-erased, so a handle holds an `Arc<dyn Dispatch<A>>` and a workflow can
+/// stay generic-free. Implemented for every `CqrsFramework<A, ES>`, so a handle hides the event
+/// store type.
+///
+/// Implement it for anything that should sit between a handle and the framework:
+///
+/// * a **wrapper that observes every command** (tracing, metrics): record the id, command and
+///   metadata, then delegate to the framework's impl. This is the `ObservedCqrs` pattern — either
+///   wrap the framework directly (generic over `ES`) or wrap `Arc<dyn Dispatch<A>>` like
+///   `Handle` does; both compose (`Handle` → wrapper → framework). Observation belongs here, not
+///   in an event-store wrapper: a send is seen before the store deduplicates it, and a backend
+///   stays free of telemetry.
+/// * a **fake** that answers from a script (`testing::RecordingDispatch`, feature `testing`).
+///
+/// A wrapper must delegate the metadata unchanged: composition of the metadata (the handle's
+/// hook, flow's own keys) is [`Handle`]'s job, so every path stamps the same keys no matter
+/// which dispatcher is behind the handle.
 pub trait Dispatch<A: Aggregate>: Send + Sync + 'static {
     /// `CqrsFramework::execute_with_metadata`.
     fn execute<'a>(
@@ -110,8 +132,8 @@ pub type MetadataHook = Arc<dyn Fn(&mut HashMap<String, String>) + Send + Sync>;
 
 /// A store-erased, cloneable sender for aggregate `A`. `Send + Sync`.
 ///
-/// Build one from the `CqrsFramework` with [`Handle::new`], or from a fake with
-/// [`Handle::from_dispatch`].
+/// Build one from the `CqrsFramework` with [`Handle::new`], or from any [`Dispatch`] — an
+/// observing wrapper, a fake — with [`Handle::from_dispatch`].
 pub struct Handle<A: Aggregate> {
     dispatch: Arc<dyn Dispatch<A>>,
     hook: Option<MetadataHook>,

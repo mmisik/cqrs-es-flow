@@ -9,6 +9,21 @@ and share a version.
 
 ## [Unreleased]
 
+### Added
+
+* **Command observation at the dispatch boundary** (`cqrs_es_flow::Dispatch`, now re-exported at
+  the crate root): the object-safe, store-erased dispatcher a `Handle` sends through is a
+  first-class extension point. `CqrsFramework<A, ES>` implements it, and a wrapper around the
+  framework (telemetry over every command; the `ObservedCqrs` pattern) implements it and plugs
+  in with `Handle::from_dispatch`, so commands sent through a `Handle` are observed without
+  touching the event store — observation never moves into a store wrapper. The decision is
+  recorded in the `command` module and `Dispatch` docs and in a new "Command routing" section
+  of `docs/notes/runtime.md`. A new integration test (`observed_dispatch.rs`) drives an
+  observing wrapper through `Handle::send` with a metadata hook and through `StepCtx::send`,
+  asserting the wrapper sees the aggregate id, command and metadata and that events carrying
+  `flow.write_id` / `flow.command_id` still reach the store, with a step retry still a
+  duplicate across the wrapper.
+
 ## [0.1.0]
 
 First release. Targets cqrs-es 0.5 and postgres-es 0.5, Rust 1.88, PostgreSQL 13 or later.
