@@ -551,6 +551,73 @@ async fn a_step_that_keeps_panicking_eventually_fails(pool: PgPool) {
     assert_eq!(inst.meta.last_error.as_deref(), Some("step panicked"));
 }
 
+/// The `position` of `aggregate_id`'s single event in the flow log.
+async fn position_of(w: &World, aggregate_id: &str) -> cqrs_es_flow::LogPosition {
+    let (tx, position): (String, i64) =
+        sqlx::query_as("SELECT tx::text, position FROM flow_log WHERE aggregate_id = $1")
+            .bind(aggregate_id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    cqrs_es_flow::LogPosition {
+        tx: tx.parse().unwrap(),
+        position,
+    }
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn a_panicking_handler_rolls_back_and_never_skips_an_event(pool: PgPool) {
+    let w = World::new(pool).await;
+    let recorder = Recorder::new();
+    let seen = Arc::clone(&recorder.seen);
+    let panic_on = Arc::clone(&recorder.panic_on);
+    *panic_on.lock().unwrap() = Some("o2".into());
+    let rt = w.builder().event_handler(recorder).build().unwrap();
+    for id in ["o1", "o2", "o3"] {
+        w.place(id).await;
+    }
+
+    // The pass itself survives: o1 is committed in a transaction of its own, the panicking
+    // batch rolled back, and a failed attempt is recorded against o2.
+    w.tick(&rt).await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["o1"],
+        "events before the panic are committed"
+    );
+    let info = w.store.subscription("recorder").await.unwrap().unwrap();
+    assert_eq!(info.position, position_of(&w, "o1").await);
+    assert_eq!(info.attempts, 1);
+    assert!(!info.parked);
+    assert!(info.retry_at.is_some());
+    assert_eq!(
+        info.last_error.as_deref(),
+        Some("handler panicked"),
+        "the panic payload lands in no record"
+    );
+
+    // The panicking event is retried with backoff and parks the subscription after the policy.
+    w.clock.advance(Duration::from_secs(10));
+    w.tick(&rt).await.unwrap();
+    w.clock.advance(Duration::from_secs(20));
+    w.tick(&rt).await.unwrap();
+    let info = w.store.subscription("recorder").await.unwrap().unwrap();
+    assert!(info.parked);
+    assert_eq!(*seen.lock().unwrap(), ["o1"]);
+
+    // Recovery: the handler stops panicking, the operator resumes, nothing was skipped and
+    // each event was delivered exactly once.
+    *panic_on.lock().unwrap() = None;
+    w.tick(&rt).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["o1"], "still parked until resumed");
+    rt.control().resume_subscription("recorder").await.unwrap();
+    w.tick(&rt).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["o1", "o2", "o3"]);
+    let info = w.store.subscription("recorder").await.unwrap().unwrap();
+    assert!(!info.parked);
+    assert_eq!(info.attempts, 0);
+}
+
 // ---- subscriptions --------------------------------------------------------------------------
 
 #[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
