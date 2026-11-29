@@ -11,6 +11,23 @@ and share a version.
 
 ### Added
 
+* **`cqrs_es_flow::is_capture_conflict`** (new `erasure` module, with
+  `CAPTURE_CONFLICT_MARKER` = `flow_capture_conflict:` and `CAPTURE_CONFLICT_SQLSTATE` =
+  `FLW02`): recognises the capture trigger's refusal of an event whose
+  `(aggregate_type, aggregate_id, sequence)` is still in `flow_log` — the aggregate's events
+  were deleted (an erasure) without erasing the `flow_log` copy — in the
+  `AggregateError::UnexpectedError` postgres-es returns, the way `is_duplicate_command`
+  recognises `FLW01`. The refusal is deliberately not `23505` (which postgres-es turns into a
+  retryable `AggregateConflict`): a retry loop cannot fix a stale copy, so an erasure workflow
+  can now match the one error whose remedy is `flow_forget_aggregate` and a resend.
+  `is_duplicate_command`'s marker prefix is mirrored on the trigger side: the `FLW02` message
+  now starts with the stable `flow_capture_conflict:` marker (migration 2; previously
+  `flow_log: ... is already in flow_log`). The semantics are documented in the `erasure`
+  module docs and a new "The capture trigger's failure modes" section of
+  `docs/notes/runtime.md`: the trigger never erases the stale rows itself — at that moment
+  they are the last copy of the erased events; the caller erases them explicitly and sends
+  again.
+
 * **"Already done" rejections** (`cqrs_es_flow::AlreadyDone`, `is_already_done`): an aggregate
   can mark the rejections that mean "the command's effect already happened" — a replayed strict
   command after a crash, a create command for an instance some other send already made — by
@@ -66,6 +83,23 @@ and share a version.
   overrides). With the default key nothing changes. See `docs/notes/runtime.md`, "Spans".
 
 ### Fixed
+
+* **A lone surrogate escape no longer makes an aggregate unwritable.** The events table stores
+  `payload`/`metadata` as `json`, which keeps text verbatim — including the NUL escape
+  `\u0000` (SQLSTATE 22P05) *and* lone surrogate escapes `\ud800`–`\udfff` outside a valid
+  pair (SQLSTATE 22P02, what `JSON.stringify` of an ill-formed JavaScript string writes).
+  Migration 1 rewrote only the NUL; a lone surrogate reached the plain `::jsonb` cast outside
+  the caught error and rolled back the whole write, and every later event of that aggregate
+  carrying such an escape failed the same way. Migration 2
+  (`0002_capture_unrepresentable_escapes.sql`, applied by `migrate` and shipped in
+  `MIGRATIONS`) redefines `flow_json_to_jsonb` to catch both SQLSTATEs and rewrite every
+  escape `jsonb` cannot represent to U+FFFD in the `flow_log` copy only, in one left-to-right
+  scan that keeps valid surrogate pairs (emoji), escaped-backslash sequences and the backfill
+  behaviour unchanged; the events row is still untouched. A json number that overflows
+  `numeric` (22003) is not rewritten — any rewrite would change its value — and still fails
+  the write, loudly. The capture trigger's failure modes (escapes, delete-and-recreate,
+  `session_replication_role = replica`) are now described together in a new section of
+  `docs/notes/runtime.md`.
 
 * **A replayed strict command no longer fails the workflow.** A workflow step that crashed after
   its command took effect used to die on the replay: the aggregate rejected the repeat ("already

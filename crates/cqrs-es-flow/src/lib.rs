@@ -50,6 +50,7 @@ pub mod clock;
 pub mod command;
 pub mod consistency;
 pub mod deadline;
+pub mod erasure;
 pub mod error;
 pub mod event_handler;
 pub mod idempotency;
@@ -75,6 +76,7 @@ pub use deadline::{
     CommandDeadline, Deadline, DeadlineKey, DeadlineOwner, Elapsed, Outcome, RawDeadlineKey,
     stable_deadline_id,
 };
+pub use erasure::{CAPTURE_CONFLICT_MARKER, CAPTURE_CONFLICT_SQLSTATE, is_capture_conflict};
 pub use error::{DeliveryError, EventHandlerError, FlowError, StepError};
 pub use event_handler::{EventHandler, Typed, TypedEventHandler};
 pub use idempotency::{

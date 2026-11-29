@@ -19,7 +19,9 @@ use crate::store::PgFlowStore;
 ///   recalled.
 /// * **To re-create an aggregate id** after deleting its events, delete the events *and* call
 ///   this, in one transaction if you can: until `flow_log` forgets the aggregate, the capture
-///   trigger refuses the first new event with SQLSTATE `FLW02` (see
+///   trigger refuses the first new event with SQLSTATE `FLW02` and the
+///   [`cqrs_es_flow::CAPTURE_CONFLICT_MARKER`] message marker — an error
+///   [`cqrs_es_flow::is_capture_conflict`] recognises (see
 ///   [`install_capture`](crate::install_capture)). Pass the transaction as the executor
 ///   (`&mut *tx`) to make the two deletions atomic:
 ///

@@ -29,11 +29,18 @@ pub struct Migration {
 /// afterwards. Calling it would try to apply the scripts a second time. Pick one of the two.
 ///
 /// New releases append migrations; the scripts of earlier versions stay as they are.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    description: "initial",
-    sql: include_str!("../migrations/0001_initial.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        description: "initial",
+        sql: include_str!("../migrations/0001_initial.sql"),
+    },
+    Migration {
+        version: 2,
+        description: "capture_unrepresentable_escapes",
+        sql: include_str!("../migrations/0002_capture_unrepresentable_escapes.sql"),
+    },
+];
 
 /// The transaction-level advisory lock key that serializes [`migrate`] across processes
 /// (`pg_advisory_xact_lock(key)`): the bytes of `"cqrsflow"`. An application that takes
