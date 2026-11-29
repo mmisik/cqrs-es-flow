@@ -24,6 +24,10 @@ pub struct Start<S> {
     pub correlation_id: Option<String>,
     /// Parent instance for child workflows.
     pub parent_id: Option<Uuid>,
+    /// Built by [`from_event`](Self::from_event) and not overridden with
+    /// [`correlated`](Self::correlated): inside the worker, [`FlowTx::spawn`](crate::FlowTx::spawn)
+    /// re-reads the correlation id from the triggering event under the configured key.
+    inherit_correlation: bool,
 }
 
 impl<S> Start<S> {
@@ -35,18 +39,27 @@ impl<S> Start<S> {
             run_at: None,
             correlation_id: None,
             parent_id: None,
+            inherit_correlation: false,
         }
     }
 
     /// Start with a deterministic id derived from workflow `G` and the triggering event, carrying
-    /// the event's `correlation_id` metadata if present.
+    /// the event's correlation id if present.
+    ///
+    /// The id is read under `"correlation_id"` here; when the start is spawned by the worker
+    /// (from a [`WorkflowStarter`] or any event handler's [`FlowTx::spawn`](crate::FlowTx::spawn)),
+    /// it is re-read under [`WorkerConfig::correlation_key`](crate::worker::WorkerConfig::correlation_key),
+    /// so a custom key is honoured. [`correlated`](Self::correlated) overrides both.
     pub fn from_event<G: Workflow>(event: &LogEvent, state: S) -> Self {
         Self {
             id: StepCtx::instance_id_for(G::NAME, event),
             state,
             run_at: None,
-            correlation_id: event.metadata_str("correlation_id").map(str::to_owned),
+            correlation_id: event
+                .metadata_str(super::ctx::DEFAULT_CORRELATION_KEY)
+                .map(str::to_owned),
             parent_id: None,
+            inherit_correlation: true,
         }
     }
 
@@ -59,7 +72,14 @@ impl<S> Start<S> {
     /// Sets the correlation id.
     pub fn correlated(mut self, correlation_id: impl Into<String>) -> Self {
         self.correlation_id = Some(correlation_id.into());
+        self.inherit_correlation = false;
         self
+    }
+
+    /// Whether [`FlowTx::spawn`](crate::FlowTx::spawn) re-reads the correlation id from the
+    /// triggering event.
+    pub(crate) fn inherits_correlation(&self) -> bool {
+        self.inherit_correlation
     }
 
     /// Makes the instance a child of `parent_id`.

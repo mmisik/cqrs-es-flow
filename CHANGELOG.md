@@ -53,6 +53,18 @@ and share a version.
   `flow.write_id` / `flow.command_id` still reach the store, with a step retry still a
   duplicate across the wrapper.
 
+* **Correlation id on the worker's spans.** `flow.react`, `flow.step` and `flow.deadline` carry an
+  optional `correlation_id` field, read from the triggering event's metadata (for `flow.react`,
+  and for `flow.step` when the instance has no stored correlation id) or from the deadline
+  payload's top-level object (`flow.deadline`). The metadata key is configurable with
+  `WorkerConfig::with_correlation_key` and defaults to `"correlation_id"`. Only that one value is
+  recorded — never payloads or other metadata — and spans without a correlation id leave the field
+  unset. The batch span (`flow.subscription_batch`) carries none: it opens before any
+  event is read. The same key carries the id through workflows: a `Start::from_event` spawned by
+  the worker stores the triggering event's value under it, and `StepCtx` stamps the stored id
+  onto commands under it, so a custom key survives every hop (`Start::correlated` still
+  overrides). With the default key nothing changes. See `docs/notes/runtime.md`, "Spans".
+
 ### Fixed
 
 * **A replayed strict command no longer fails the workflow.** A workflow step that crashed after
@@ -77,15 +89,6 @@ and share a version.
   server-side), and a due-item task that still panics (a worker or store bug) is logged with
   `warn!` instead of being silently joined. Worker-loop and store panics still end `run` with
   `FlowError::Invalid`, unchanged: that is a bug in the worker, not user input.
-
-* **Correlation id on the worker's spans.** `flow.react`, `flow.step` and `flow.deadline` carry an
-  optional `correlation_id` field, read from the triggering event's metadata (for `flow.react`,
-  and for `flow.step` when the instance has no stored correlation id) or from the deadline
-  payload's top-level object (`flow.deadline`). The metadata key is configurable with
-  `WorkerConfig::with_correlation_key` and defaults to `"correlation_id"`. Only that one value is
-  recorded — never payloads or other metadata — and spans without a correlation id leave the field
-  unset. The batch span (`flow.subscription_batch`) carries none: it opens before any
-  event is read. See `docs/notes/runtime.md`, "Spans".
 
 ## [0.1.0]
 

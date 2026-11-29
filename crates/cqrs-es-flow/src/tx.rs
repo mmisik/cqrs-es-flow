@@ -123,6 +123,9 @@ pub trait TxOps: Send + Any {
 /// Handle given to handlers for work that must commit with the checkpoint.
 pub struct FlowTx<'a> {
     ops: &'a mut dyn TxOps,
+    /// Set by the worker: the triggering event's correlation id, read under the configured
+    /// key. `None` outside the worker, where a start keeps what it was built with.
+    event_correlation: Option<Option<String>>,
 }
 
 impl std::fmt::Debug for FlowTx<'_> {
@@ -134,7 +137,17 @@ impl std::fmt::Debug for FlowTx<'_> {
 impl<'a> FlowTx<'a> {
     /// Wraps backend operations. Called by stores and the worker.
     pub fn new(ops: &'a mut dyn TxOps) -> Self {
-        Self { ops }
+        Self {
+            ops,
+            event_correlation: None,
+        }
+    }
+
+    /// Records the triggering event's correlation id (read under the worker's configured key)
+    /// for starts built with [`Start::from_event`].
+    pub(crate) fn with_event_correlation(mut self, correlation_id: Option<String>) -> Self {
+        self.event_correlation = Some(correlation_id);
+        self
     }
 
     /// The worker clock's "now".
@@ -143,15 +156,23 @@ impl<'a> FlowTx<'a> {
     }
 
     /// Starts workflow `S`. Idempotent by the start's id; returns `false` if it already existed.
+    ///
+    /// A start built with [`Start::from_event`] (and not [`correlated`](Start::correlated))
+    /// takes its correlation id from the triggering event under
+    /// [`WorkerConfig::correlation_key`](crate::worker::WorkerConfig::correlation_key).
     pub async fn spawn<S: Workflow>(&mut self, start: Start<S::State>) -> Result<bool, FlowError> {
         let now = self.now();
+        let correlation_id = match (&self.event_correlation, start.inherits_correlation()) {
+            (Some(inherited), true) => inherited.clone(),
+            _ => start.correlation_id,
+        };
         let req = SpawnWorkflow {
             workflow: S::NAME,
             id: start.id,
             step: start.state.step(),
             state: start.state.encode()?,
             run_at: start.run_at.unwrap_or(now),
-            correlation_id: start.correlation_id,
+            correlation_id,
             parent_id: start.parent_id,
         };
         self.ops.spawn_workflow(req).await
