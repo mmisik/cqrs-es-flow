@@ -203,6 +203,107 @@ async fn the_backfill_sanitizes_nul_escapes_too(pool: PgPool) {
     assert_eq!(metadata["m"], "\u{fffd}");
 }
 
+/// Lone surrogate escapes are the second escape `json` stores verbatim and `jsonb` cannot
+/// represent (SQLSTATE 22P02, not the 22P05 of a NUL). Before migration 2 the plain cast ran
+/// outside the caught error, so the whole write rolled back - and every retry with the same
+/// payload failed the same way: the aggregate was unwritable. Now the escape becomes U+FFFD in
+/// the flow_log copy only, and the aggregate stays writable. // P2-3
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn a_lone_surrogate_escape_commits_and_is_replaced_in_the_log(pool: PgPool) {
+    setup(&pool).await;
+    // Lone highs and lows in values and a key; a high at the end of a string; a high followed by
+    // another escape; one next to a NUL; and the escaped-backslash forms that are not escapes.
+    insert_raw(
+        &pool,
+        "s1",
+        1,
+        r#"{"a":"x\ud800y","b":"\udc00","end":"z\udbff","high_esc":"\ud800\n","mix":"\ud83d\u0000","\ud800k":1,"lit":"\\ud800","two":"\\\ud800"}"#,
+        r#"{"m":"\udfff"}"#,
+    )
+    .await
+    .unwrap();
+
+    let events: String =
+        sqlx::query_scalar("SELECT payload::text FROM events WHERE aggregate_id = 's1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        events.contains(r"x\ud800y"),
+        "the original row is untouched: {events}"
+    );
+
+    let (payload, metadata) = log_text(&pool, "s1", 1).await;
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+    assert_eq!(payload["a"], "x\u{fffd}y");
+    assert_eq!(payload["b"], "\u{fffd}");
+    assert_eq!(payload["end"], "z\u{fffd}");
+    assert_eq!(payload["high_esc"], "\u{fffd}\n");
+    assert_eq!(payload["mix"], "\u{fffd}\u{fffd}", "the NUL goes too");
+    assert_eq!(payload["\u{fffd}k"], 1);
+    assert_eq!(
+        payload["lit"], "\\ud800",
+        "an escaped backslash is not a surrogate escape"
+    );
+    assert_eq!(payload["two"], "\\\u{fffd}");
+    assert_eq!(metadata["m"], "\u{fffd}");
+
+    let rt = worker(&pool);
+    pump_to(&rt, &pool, 1).await;
+}
+
+/// A valid surrogate pair is real text (an emoji): the rewrite must keep it exactly, in both hex
+/// spellings, next to rewritten lone escapes. // P2-3
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn a_valid_surrogate_pair_is_kept_as_it_is(pool: PgPool) {
+    setup(&pool).await;
+    insert_raw(
+        &pool,
+        "p1",
+        1,
+        r#"{"lower":"\ud83d\ude00","upper":"\uD83D\uDE00","astral":"\udbff\udfff","next_to_lone":"\ud83d\ude00\ud800"}"#,
+        "{}",
+    )
+    .await
+    .unwrap();
+    let (payload, _) = log_text(&pool, "p1", 1).await;
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["lower"], "\u{1f600}");
+    assert_eq!(payload["upper"], "\u{1f600}");
+    assert_eq!(payload["astral"], "\u{10ffff}");
+    assert_eq!(
+        payload["next_to_lone"], "\u{1f600}\u{fffd}",
+        "only the unpaired escape is replaced"
+    );
+}
+
+/// The backfill copies existing events through the same rewrite, so a lone surrogate in
+/// already-stored events does not block `install_capture`. // P2-3
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn the_backfill_sanitizes_surrogate_escapes_too(pool: PgPool) {
+    create_events_table(&pool).await;
+    insert_raw(
+        &pool,
+        "b2",
+        1,
+        r#"{"a":"x\ud800y","pair":"\ud83d\ude00","lit":"\\ud800"}"#,
+        r#"{"m":"\udc00"}"#,
+    )
+    .await
+    .unwrap();
+    postgres_es_flow::install_capture(&pool, "events", CaptureOptions::default())
+        .await
+        .unwrap();
+    let (payload, metadata) = log_text(&pool, "b2", 1).await;
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+    assert_eq!(payload["a"], "x\u{fffd}y");
+    assert_eq!(payload["pair"], "\u{1f600}");
+    assert_eq!(payload["lit"], "\\ud800");
+    assert_eq!(metadata["m"], "\u{fffd}");
+}
+
 // ---- 2. delete and re-create -----------------------------------------------------------------
 
 #[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
@@ -230,8 +331,14 @@ async fn recreating_a_deleted_aggregate_without_forgetting_it_is_refused_with_fl
     let db = err.as_database_error().unwrap();
     assert!(db.message().contains("Note/gone"), "{}", db.message());
     assert!(db.message().contains("sequence 1"), "{}", db.message());
+    assert!(
+        db.message().starts_with("flow_capture_conflict:"),
+        "the stable marker is at the start: {}",
+        db.message()
+    );
 
-    // Through postgres-es: not the retryable optimistic-lock error.
+    // Through postgres-es: not the retryable optimistic-lock error, but the precise,
+    // matchable capture conflict.
     let err = cqrs
         .execute("gone", Write("again".into()))
         .await
@@ -241,11 +348,68 @@ async fn recreating_a_deleted_aggregate_without_forgetting_it_is_refused_with_fl
         "postgres-es must not retry this: {err:?}"
     );
     assert!(err.to_string().contains("flow_log"), "{err}");
+    assert!(
+        cqrs_es_flow::is_capture_conflict(&err),
+        "the erasure workflow can match it: {err}"
+    );
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE aggregate_type = 'Note'")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(n, 0);
+}
+
+/// The full GDPR-erasure shape across two lifetimes of one aggregate id: write, delete the
+/// events *without* forgetting the log copy (the erasure bug), re-create - refused with the
+/// precise capture conflict - then apply the remedy (`flow_forget_aggregate`) and re-create
+/// again: the id is writable, captured and delivered. // P2-3
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn an_erased_aggregate_id_is_writable_again_once_the_stale_copy_is_erased(pool: PgPool) {
+    setup(&pool).await;
+    let cqrs = Arc::new(postgres_cqrs::<Note>(pool.clone(), vec![], ()));
+
+    // Lifetime 1.
+    cqrs.execute("cust-1", Write("born".into())).await.unwrap();
+    cqrs.execute("cust-1", Write("grew".into())).await.unwrap();
+    let rt = worker(&pool);
+    pump_to(&rt, &pool, 2).await;
+
+    // The erasure deletes the events but misses the flow_log copy.
+    sqlx::query("DELETE FROM events WHERE aggregate_id = 'cust-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Lifetime 2, first attempt: the capture conflict, recognisable and not a conflict to retry.
+    let err = cqrs
+        .execute("cust-1", Write("reborn".into()))
+        .await
+        .unwrap_err();
+    assert!(cqrs_es_flow::is_capture_conflict(&err), "{err:?}");
+    assert!(!matches!(err, AggregateError::AggregateConflict));
+    // Nothing was written.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE aggregate_id = 'cust-1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+
+    // The remedy the error points at: erase the stale copy.
+    let forgotten: i64 = sqlx::query_scalar("SELECT flow_forget_aggregate('Note', 'cust-1')")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(forgotten, 2);
+
+    // Lifetime 2, second attempt: writable again, captured and delivered.
+    cqrs.execute("cust-1", Write("reborn".into()))
+        .await
+        .unwrap();
+    pump_to(&rt, &pool, 3).await;
+    let (payload, _) = log_text(&pool, "cust-1", 1).await;
+    assert!(payload.contains("reborn"), "{payload}");
+    let info = rt.store().subscription("sink").await.unwrap().unwrap();
+    assert!(!info.parked);
 }
 
 #[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]

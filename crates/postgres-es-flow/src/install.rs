@@ -84,12 +84,15 @@ impl CaptureOptions {
 /// the events table is truncated (checkpoints stay valid; if several events tables feed one
 /// `flow_log`, truncating any of them empties the copy of all). Re-installing replaces both.
 ///
-/// What the trigger does to an event is described in the README: a NUL (`\u0000`) in the payload
-/// or metadata becomes U+FFFD in the `flow_log` copy only, and an event whose
-/// `(aggregate_type, aggregate_id, sequence)` is still in `flow_log` (its aggregate's events were
-/// deleted) is refused with SQLSTATE `FLW02` until [`forget_aggregate`](crate::forget_aggregate)
-/// is called. Triggers do not fire under `session_replication_role = replica` (data-only
-/// `pg_restore`, logical replication apply): restore `flow_log` with `events`.
+/// What the trigger does to an event is described in the README: a NUL (`\u0000`) or a lone
+/// surrogate escape in the payload or metadata becomes U+FFFD in the `flow_log` copy only, and an
+/// event whose `(aggregate_type, aggregate_id, sequence)` is still in `flow_log` (its aggregate's
+/// events were deleted) is refused with SQLSTATE `FLW02` and the stable
+/// [`cqrs_es_flow::CAPTURE_CONFLICT_MARKER`](cqrs_es_flow) message marker, matchable with
+/// [`cqrs_es_flow::is_capture_conflict`], until
+/// [`forget_aggregate`](crate::forget_aggregate) is called. Triggers do not fire under
+/// `session_replication_role = replica` (data-only `pg_restore`, logical replication apply):
+/// restore `flow_log` with `events`.
 ///
 /// Backfill, trigger creation and registration in `flow_capture_tables` run in the same
 /// transaction, under a lock that blocks inserts until commit. The first install on a non-empty table

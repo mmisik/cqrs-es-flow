@@ -352,11 +352,18 @@ fn the_hidden_sqlx_migrator_matches_the_public_scripts() {
 /// The hash is over the UTF-8 bytes of the script, the same bytes the ledger's checksum covers
 /// (`sha256(convert_to(sql, 'UTF8'))` in `migrate`). Append a row when you add a migration; never
 /// change an existing row after 0.1.
-const PINNED: &[(i64, &str, &str)] = &[(
-    1,
-    "initial",
-    "6a9cd67962f591bbe04be84242ccafebaebf38a92ddbe0cfac6822324f01a9d5",
-)];
+const PINNED: &[(i64, &str, &str)] = &[
+    (
+        1,
+        "initial",
+        "6a9cd67962f591bbe04be84242ccafebaebf38a92ddbe0cfac6822324f01a9d5",
+    ),
+    (
+        2,
+        "capture_unrepresentable_escapes",
+        "76034023a70a19ac271c1b69dda9f4030dc45feee9d24f5531bdbf399df0ccba",
+    ),
+];
 
 const FROZEN: &str = "Released migrations are immutable: a database migrated by an earlier \
     release stores the old checksum, and `migrate` refuses to continue on a mismatch. Add a new \

@@ -185,26 +185,35 @@ notify queue and make every NOTIFY fail, so only enable it where you need the la
 The trigger is the only writer of `flow_log`, and it runs inside the transaction that inserts
 the event. Three situations need to be known.
 
-* **NUL characters in a payload.** The postgres-es events table stores `payload` and `metadata`
-  as `json`, which keeps the text as it was written, including the escape `\u0000` (what
-  `serde_json` writes for a NUL character). `flow_log` stores `jsonb`, which cannot hold NUL.
-  Instead of failing the writer's transaction, the trigger (and the backfill of `install_capture`)
-  replaces each real `\u0000` escape by `\ufffd`, U+FFFD, the replacement character, in the
-  `flow_log` copy, in payload and metadata, object keys included. The row in `events` is not
-  touched, so **what a subscriber receives differs from the stored event only in NUL turned into
-  U+FFFD**. A literal backslash sequence (the JSON text `"\\u0000"`, the six characters
-  `\u0000`) is not a NUL and stays as it is. Payloads without the escape pay one text search.
-  (Stock postgres-es 0.5 sends the payload as binary `jsonb`, so Postgres rejects a NUL before
-  any trigger runs; this affects writers that send json as text: raw SQL, `COPY`,
+* **Unrepresentable Unicode escapes in a payload.** The postgres-es events table stores `payload`
+  and `metadata` as `json`, which keeps the text as it was written. `flow_log` stores `jsonb`,
+  which cannot represent two kinds of escape the `json` type accepts verbatim: the NUL escape
+  `\u0000` (what `serde_json` writes for a NUL character) and a **lone surrogate escape**
+  (`\ud800`–`\udfff` outside a `\udXXX\udYYY` pair — what `JSON.stringify` of an ill-formed
+  JavaScript string writes; a valid pair, e.g. an emoji, is fine). Instead of failing the
+  writer's transaction, the trigger (and the backfill of `install_capture`) replaces each such
+  escape by `\ufffd`, U+FFFD, the replacement character, in the `flow_log` copy, in payload and
+  metadata, object keys included. The row in `events` is not touched, so **what a subscriber
+  receives differs from the stored event only in unrepresentable escapes turned into U+FFFD**.
+  A literal backslash sequence (the JSON text `"\\u0000"`, the six characters `\u0000`) is not
+  an escape and stays as it is. Payloads without such an escape pay one regex scan. A json
+  *number* that overflows `numeric` (e.g. `1e100000000000`, SQLSTATE 22003) is not rewritten —
+  any rewrite would change its value — so it still fails the write, loudly.
+  (Stock postgres-es 0.5 sends the payload as binary `jsonb`, so Postgres rejects these escapes
+  before any trigger runs; this affects writers that send json as text: raw SQL, `COPY`,
   `pg_restore`, other clients.)
 * **Deleting events and writing the same aggregate id again.** `flow_log` still holds the old
   copy of the aggregate, and its key `(aggregate_type, aggregate_id, sequence)` is unique. The
-  trigger refuses the new event with **SQLSTATE `FLW02`** (message `flow_log: <type>/<id>
-  sequence <n> is already in flow_log; ...`, with a hint), and the commit rolls back. Like
-  `FLW01` it is deliberately not `23505`, which postgres-es turns into the retryable
-  `AggregateConflict`: callers would retry forever. postgres-es surfaces it as
-  `AggregateError::UnexpectedError`. To re-create an aggregate id, delete its events **and**
-  forget its log copy, in one transaction if you can:
+  trigger refuses the new event with **SQLSTATE `FLW02`** (message
+  `flow_capture_conflict: <type>/<id> sequence <n> is already in flow_log; ...`, with a hint),
+  and the commit rolls back. Like `FLW01` it is deliberately not `23505`, which postgres-es
+  turns into the retryable `AggregateConflict`: callers would retry forever, and the stale copy
+  never goes away on its own. postgres-es surfaces it as `AggregateError::UnexpectedError`;
+  [`cqrs_es_flow::is_capture_conflict`](https://docs.rs/cqrs-es-flow) recognises it (the stable
+  `flow_capture_conflict:` marker in the error chain), so an erasure workflow can react
+  precisely: erase the stale copy, then send again. The trigger does not erase the stale rows
+  itself — at that moment they are the last copy of the erased events. To re-create an
+  aggregate id, delete its events **and** forget its log copy, in one transaction if you can:
 
   ```sql
   BEGIN;
@@ -345,6 +354,10 @@ There are **no pruning helpers in 0.1**, apart from `flow_forget_aggregate` /
 (for example a GDPR erasure request):
 
 1. in one transaction, delete its `events` rows and call `forget_aggregate` (above);
+   if the forget is missed, the aggregate's id is unwritable until the copy is erased, and the
+   re-creation fails with the capture conflict that
+   [`cqrs_es_flow::is_capture_conflict`](https://docs.rs/cqrs-es-flow) recognises (see "What the
+   capture trigger does to your events" above);
 2. delete or anonymise the workflow instances that carry its data yourself (`flow_sagas.state`,
    `flow_sagas.wake`, `flow_history.detail`, `flow_waits`);
 3. remember that handlers have already copied what they received into your own projections, and
@@ -508,7 +521,10 @@ processes may call it at once, and it is idempotent. If a script that was alread
 longer matches the one this version ships, or the ledger lists a migration this version does not
 know, it stops with an error naming the version and changes nothing.
 
-The initial migration, `0001_initial.sql`, creates the complete Flow schema in one transaction.
+The migrations are plain SQL, applied in order: `0001_initial.sql` creates the complete Flow
+schema in one transaction, `0002_capture_unrepresentable_escapes.sql` (migration 2) hardens the
+capture against the Unicode escapes `jsonb` cannot represent and marks the capture-conflict
+refusal with the `flow_capture_conflict:` marker.
 
 If you manage your schema with another tool (Flyway, `refinery`, `psql`, ...), take the scripts
 from `postgres_es_flow::MIGRATIONS` (an ordered slice of `version`, `description`, `sql`), apply
