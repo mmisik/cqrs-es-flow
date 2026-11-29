@@ -4,6 +4,8 @@
 //! Every method here is a single atomic unit in the backend. Fenced methods take a [`Claim`] and
 //! must fail with [`FlowError::ClaimLost`] when the claim token no longer matches (the lease
 //! expired and another worker took the item), so a stale worker can never overwrite progress.
+//! The three `instance_*` query methods are the exception: they are plain reads for operator
+//! tooling (see the types below), never fences and never locks the matcher or the due queue use.
 
 use std::time::Duration;
 
@@ -16,12 +18,14 @@ use crate::log::LogPosition;
 
 mod deadline;
 mod operator;
+mod query;
 mod queue;
 mod subscription;
 mod workflow;
 
 pub use deadline::*;
 pub use operator::*;
+pub use query::*;
 pub use queue::*;
 pub use subscription::*;
 pub use workflow::*;
@@ -176,4 +180,92 @@ pub trait FlowStore: Send + Sync + 'static {
         subject: Uuid,
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<HistoryEntry>, FlowError>>;
+
+    /// Lists workflow instances, filtered and paged, newest first.
+    ///
+    /// For operator tooling (the Phase-76-style reader, snapshots, dashboards): a plain read of
+    /// committed rows that takes none of the locks the matcher and the due queue use and never
+    /// waits for a worker. The entry type is the envelope [`InstanceMeta`] only — a listing
+    /// never carries a step state or a wake payload; use
+    /// [`instance_view`](Self::instance_view) for one instance's state.
+    ///
+    /// Ordering and paging ([`InstancePage`] and [`InstanceFilter`] hold the details):
+    ///
+    /// * Order is `(created_at DESC, id DESC)`. Stable: the same data always yields the same
+    ///   order, and the pair never changes for an existing instance.
+    /// * Paging is a keyset on that pair — pass the page's `next_cursor` as
+    ///   [`InstanceFilter::after`] — never `LIMIT .. OFFSET`, which a concurrent transition
+    ///   would shift. A page is at most one query with a server-side `LIMIT`.
+    /// * The filter's `limit` is `0` for the default of 50, clamped above to 500.
+    ///
+    /// # Errors
+    ///
+    /// [`FlowError::Invalid`] on a store that does not implement it (the default). Required for
+    /// a conforming store: the conformance group `queries` fails without it, like `positions`.
+    fn list_instances<'a>(
+        &'a self,
+        filter: &'a InstanceFilter,
+    ) -> BoxFuture<'a, Result<InstancePage, FlowError>> {
+        let _ = filter;
+        Box::pin(async {
+            Err(FlowError::Invalid(
+                "list_instances is not supported by this store".into(),
+            ))
+        })
+    }
+
+    /// One workflow instance for an operator view: envelope, step state, wake kind and bounded
+    /// history. `None` for an unknown id.
+    ///
+    /// A plain read like [`list_instances`](Self::list_instances), never touching a worker's
+    /// locks. Privacy ([`InstanceViewOptions`] holds the knobs): the wake is reported as its *kind*
+    /// string, and history `detail` — error texts, operator reasons, actors, anything the
+    /// runtime stored on an entry — is omitted (`detail = null`, the column not even read)
+    /// unless [`InstanceViewOptions::history_detail`] is set. The step state is part of the
+    /// view on purpose: whoever asks for this one instance asked for its data, the same
+    /// exposure [`instance`](Self::instance) has. The history is at most
+    /// [`InstanceViewOptions::history_limit`] entries (`0` = default 20), newest first.
+    ///
+    /// The two reads (envelope, history) are separate statements, each its own snapshot: an
+    /// instance transitioning mid-call can pair an older envelope with a newer history. The
+    /// history's `at` timestamps tell the two apart.
+    ///
+    /// # Errors
+    ///
+    /// [`FlowError::Invalid`] on a store that does not implement it (the default). Required for
+    /// a conforming store (the conformance group `queries`).
+    fn instance_view<'a>(
+        &'a self,
+        id: Uuid,
+        options: &'a InstanceViewOptions,
+    ) -> BoxFuture<'a, Result<Option<InstanceView>, FlowError>> {
+        let _ = (id, options);
+        Box::pin(async {
+            Err(FlowError::Invalid(
+                "instance_view is not supported by this store".into(),
+            ))
+        })
+    }
+
+    /// Per-status instance counts per workflow, for dashboards and queues: one
+    /// [`InstanceCounts`] per workflow that has instances, ordered by workflow name.
+    ///
+    /// A plain read like [`list_instances`](Self::list_instances). Pass `Some(workflow)` for
+    /// just that workflow (`Workflow::NAME`); `None` counts across the store.
+    ///
+    /// # Errors
+    ///
+    /// [`FlowError::Invalid`] on a store that does not implement it (the default). Required for
+    /// a conforming store (the conformance group `queries`).
+    fn instance_summary<'a>(
+        &'a self,
+        workflow: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<InstanceCounts>, FlowError>> {
+        let _ = workflow;
+        Box::pin(async {
+            Err(FlowError::Invalid(
+                "instance_summary is not supported by this store".into(),
+            ))
+        })
+    }
 }

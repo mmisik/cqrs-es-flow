@@ -31,9 +31,10 @@ use crate::idempotency::DuplicateCommand;
 use crate::log::{LogEvent, LogPosition};
 use crate::store::{
     Claim, DeadlineRecord, DeadlineStatus, DeliveryRecord, DueItem, DueRoutes, FailureOutcome,
-    FlowStore, HistoryEntry, InstanceMeta, NextRun, Operation, OperationOutcome, OperatorAction,
-    StepRecord, SubscriptionFailure, SubscriptionInfo, SubscriptionTx, WorkflowRecord,
-    WorkflowStatus,
+    FlowStore, HistoryEntry, InstanceCounts, InstanceCursor, InstanceFilter, InstanceMeta,
+    InstancePage, InstanceView, InstanceViewOptions, NextRun, Operation, OperationOutcome,
+    OperatorAction, StepRecord, SubscriptionFailure, SubscriptionInfo, SubscriptionTx,
+    WorkflowRecord, WorkflowStatus,
 };
 use crate::tx::{ScheduleDeadline, SpawnWorkflow, TxOps};
 use crate::worker::WAITS_SUBSCRIPTION;
@@ -776,6 +777,94 @@ impl FlowStore for MemFlowStore {
             .cloned()
             .collect();
         ready(Ok(entries))
+    }
+
+    fn list_instances<'a>(
+        &'a self,
+        filter: &'a InstanceFilter,
+    ) -> BoxFuture<'a, Result<InstancePage, FlowError>> {
+        let st = self.shared.lock();
+        let mut all: Vec<InstanceMeta> = st
+            .workflows
+            .values()
+            .filter(|row| filter.matches(&row.rec.meta))
+            .map(|row| row.rec.meta.clone())
+            .collect();
+        // The listing's order: (created_at, id) descending, the same tuple the keyset compares.
+        all.sort_by_key(|meta| std::cmp::Reverse((meta.created_at, meta.id)));
+        let limit = filter.page_size();
+        let mut next_cursor = None;
+        if all.len() > limit {
+            all.truncate(limit);
+            if let Some(last) = all.last() {
+                next_cursor = Some(InstanceCursor::new(last.created_at, last.id));
+            }
+        }
+        ready(Ok(InstancePage::new(all, next_cursor)))
+    }
+
+    fn instance_view<'a>(
+        &'a self,
+        id: Uuid,
+        options: &'a InstanceViewOptions,
+    ) -> BoxFuture<'a, Result<Option<InstanceView>, FlowError>> {
+        let st = self.shared.lock();
+        let Some(row) = st.workflows.get(&id) else {
+            return ready(Ok(None));
+        };
+        let history = st
+            .history
+            .iter()
+            .rev()
+            .filter(|h| h.subject_id == id)
+            .take(options.history_size())
+            .map(|e| {
+                let detail = options.history_detail.then(|| e.detail.clone());
+                HistoryEntry::new(e.at, e.subject_id, &e.kind)
+                    .with_step(e.step.clone())
+                    .with_detail(detail.unwrap_or(Value::Null))
+                    .with_operation_id(e.operation_id)
+            })
+            .collect();
+        ready(Ok(Some(InstanceView::new(
+            row.rec.meta.clone(),
+            row.rec.state.clone(),
+            row.wake.kind().to_owned(),
+            history,
+        ))))
+    }
+
+    fn instance_summary<'a>(
+        &'a self,
+        workflow: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<InstanceCounts>, FlowError>> {
+        let st = self.shared.lock();
+        let mut per_workflow: HashMap<String, [u64; 6]> = HashMap::new();
+        for row in st.workflows.values() {
+            if let Some(wanted) = workflow
+                && row.rec.meta.workflow != wanted
+            {
+                continue;
+            }
+            let slot = match row.rec.meta.status {
+                WorkflowStatus::Ready => 0,
+                WorkflowStatus::Running => 1,
+                WorkflowStatus::Waiting => 2,
+                WorkflowStatus::Completed => 3,
+                WorkflowStatus::Failed => 4,
+                WorkflowStatus::Cancelled => 5,
+            };
+            let counts = per_workflow
+                .entry(row.rec.meta.workflow.clone())
+                .or_default();
+            counts[slot] += 1;
+        }
+        let mut counts: Vec<InstanceCounts> = per_workflow
+            .into_iter()
+            .map(|(workflow, c)| InstanceCounts::new(workflow, c[0], c[1], c[2], c[3], c[4], c[5]))
+            .collect();
+        counts.sort_by(|a, b| a.workflow.cmp(&b.workflow));
+        ready(Ok(counts))
     }
 }
 

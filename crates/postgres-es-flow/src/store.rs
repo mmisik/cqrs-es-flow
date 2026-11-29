@@ -8,15 +8,16 @@ use cqrs_es_flow::FlowError;
 use cqrs_es_flow::log::LogPosition;
 use cqrs_es_flow::store::{
     Claim, DeadlineRecord, DeliveryRecord, DueItem, DueRoutes, FailureOutcome, FlowStore,
-    HistoryEntry, OperationOutcome, OperatorAction, StepRecord, SubscriptionFailure,
-    SubscriptionInfo, SubscriptionTx, WorkflowRecord,
+    HistoryEntry, InstanceCounts, InstanceFilter, InstancePage, InstanceView, InstanceViewOptions,
+    OperationOutcome, OperatorAction, StepRecord, SubscriptionFailure, SubscriptionInfo,
+    SubscriptionTx, WorkflowRecord,
 };
 use futures::future::BoxFuture;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::subscription::Shared;
-use crate::{control, queue, subscription};
+use crate::{control, query, queue, subscription};
 
 /// Tuning for [`PgFlowStore`].
 ///
@@ -204,5 +205,27 @@ impl FlowStore for PgFlowStore {
         limit: usize,
     ) -> BoxFuture<'_, Result<Vec<HistoryEntry>, FlowError>> {
         Box::pin(control::history(self, subject, limit))
+    }
+
+    fn list_instances<'a>(
+        &'a self,
+        filter: &'a InstanceFilter,
+    ) -> BoxFuture<'a, Result<InstancePage, FlowError>> {
+        Box::pin(query::list_instances(self, filter))
+    }
+
+    fn instance_view<'a>(
+        &'a self,
+        id: Uuid,
+        options: &'a InstanceViewOptions,
+    ) -> BoxFuture<'a, Result<Option<InstanceView>, FlowError>> {
+        Box::pin(query::instance_view(self, id, options))
+    }
+
+    fn instance_summary<'a>(
+        &'a self,
+        workflow: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<InstanceCounts>, FlowError>> {
+        Box::pin(query::instance_summary(self, workflow))
     }
 }

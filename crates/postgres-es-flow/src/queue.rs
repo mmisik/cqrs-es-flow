@@ -41,6 +41,11 @@ fn unsupported(what: &str) -> FlowError {
     ))
 }
 
+/// Columns of `flow_sagas` that [`meta_from_row`] reads: the envelope, no state, no wake.
+pub(crate) const SAGA_META_COLUMNS: &str = "id, saga, step, status, compensating, attempts, \
+     transitions, polls, run_at, correlation_id, parent_id, root_id, last_error, created_at, \
+     updated_at";
+
 /// Columns of `flow_sagas` that [`saga_from_row`] reads.
 pub(crate) const SAGA_COLUMNS: &str = "id, saga, step, state, status, compensating, attempts, \
      transitions, polls, run_at, correlation_id, parent_id, root_id, last_error, created_at, \
@@ -54,14 +59,14 @@ fn to_u32(v: i32) -> u32 {
     u32::try_from(v).unwrap_or(0)
 }
 
-pub(crate) fn workflow_from_row(row: &PgRow) -> Result<(WorkflowRecord, Wake), FlowError> {
+/// The envelope of the instance in `row` (columns [`SAGA_META_COLUMNS`]).
+pub(crate) fn meta_from_row(row: &PgRow) -> Result<InstanceMeta, FlowError> {
     let status: String = row.try_get("status").map_err(storage)?;
     let status = WorkflowStatus::parse(&status)
         .ok_or_else(|| FlowError::Invalid(format!("unknown saga status `{status}`")))?;
     let transitions: i64 = row.try_get("transitions").map_err(storage)?;
     let attempts: i32 = row.try_get("attempts").map_err(storage)?;
-    let wake: Value = row.try_get("wake").map_err(storage)?;
-    let meta = InstanceMeta::new(
+    Ok(InstanceMeta::new(
         row.try_get("id").map_err(storage)?,
         row.try_get::<String, _>("saga").map_err(storage)?,
         row.try_get::<String, _>("step").map_err(storage)?,
@@ -77,7 +82,12 @@ pub(crate) fn workflow_from_row(row: &PgRow) -> Result<(WorkflowRecord, Wake), F
     .with_parent_id(row.try_get("parent_id").map_err(storage)?)
     .with_root_id(row.try_get("root_id").map_err(storage)?)
     .with_last_error(row.try_get("last_error").map_err(storage)?)
-    .with_updated_at(row.try_get("updated_at").map_err(storage)?);
+    .with_updated_at(row.try_get("updated_at").map_err(storage)?))
+}
+
+pub(crate) fn workflow_from_row(row: &PgRow) -> Result<(WorkflowRecord, Wake), FlowError> {
+    let meta = meta_from_row(row)?;
+    let wake: Value = row.try_get("wake").map_err(storage)?;
     let record = WorkflowRecord::new(meta, row.try_get("state").map_err(storage)?);
     Ok((record, serde_json::from_value(wake)?))
 }
