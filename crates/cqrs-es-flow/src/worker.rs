@@ -115,6 +115,14 @@ pub struct WorkerConfig {
     pub step_timeout: Duration,
     /// Poll fallback when no notification arrives.
     pub poll_interval: Duration,
+    /// The metadata key the worker reads for the optional `correlation_id` field of its spans:
+    /// the triggering event's metadata on `flow.react` (and on `flow.step`, when the instance has
+    /// no stored correlation id) and the deadline payload's top-level object on `flow.deadline`.
+    /// Only the value under this one key is recorded, and only when it is a string; payloads and
+    /// other metadata are never logged. The stored correlation id a workflow was spawned with
+    /// ([`Start::correlated`](crate::workflow::Start::correlated), or the starting event's
+    /// `correlation_id` metadata) is independent of this setting. Default: `"correlation_id"`.
+    pub correlation_key: String,
 }
 
 impl Default for WorkerConfig {
@@ -129,6 +137,7 @@ impl Default for WorkerConfig {
             lease: Duration::from_secs(300),
             step_timeout: Duration::from_secs(150),
             poll_interval: Duration::from_millis(500),
+            correlation_key: "correlation_id".to_owned(),
         }
     }
 }
@@ -185,6 +194,12 @@ impl WorkerConfig {
     /// Sets [`poll_interval`](Self::poll_interval).
     pub fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
         self.poll_interval = poll_interval;
+        self
+    }
+
+    /// Sets [`correlation_key`](Self::correlation_key).
+    pub fn with_correlation_key(mut self, correlation_key: impl Into<String>) -> Self {
+        self.correlation_key = correlation_key.into();
         self
     }
 }

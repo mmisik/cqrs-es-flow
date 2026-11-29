@@ -575,8 +575,11 @@ impl Worker {
                         aggregate_type = %event.aggregate_type,
                         aggregate_id = %event.aggregate_id,
                         event_type = %event.event_type,
-                        correlation_id = event.metadata_str("correlation_id"),
+                        correlation_id = tracing::field::Empty,
                     );
+                    if let Some(id) = event.metadata_str(&cfg.correlation_key) {
+                        span.record("correlation_id", id);
+                    }
                     let mut flow_tx = crate::tx::FlowTx::new(&mut *tx);
                     let call = guarded(
                         cfg.handler_timeout,
@@ -732,6 +735,16 @@ impl Worker {
     async fn run_workflow(&self, claim: Claim, record: WorkflowRecord, wake: Wake) {
         let cfg = &self.inner.config;
         let meta = &record.meta;
+        // The instance's stored correlation id wins (it is what `StepCtx` stamps onto commands);
+        // a run woken by an event falls back to that event's metadata under the configured key.
+        let wake_event = match &wake {
+            Wake::Event(event) => Some(event),
+            _ => None,
+        };
+        let correlation_id = meta
+            .correlation_id
+            .as_deref()
+            .or_else(|| wake_event.and_then(|e| e.metadata_str(&cfg.correlation_key)));
         let span = info_span!(
             "flow.step",
             saga = %meta.workflow,
@@ -739,8 +752,11 @@ impl Worker {
             instance_id = %meta.id,
             attempt = claim.attempt,
             wake = wake.kind(),
-            correlation_id = meta.correlation_id.as_deref(),
+            correlation_id = tracing::field::Empty,
         );
+        if let Some(id) = correlation_id {
+            span.record("correlation_id", id);
+        }
         async {
             let started = tokio::time::Instant::now();
             let now = self.inner.clock.now();
@@ -870,7 +886,17 @@ impl Worker {
             id = %record.id,
             generation = record.generation,
             attempt = claim.attempt,
+            correlation_id = tracing::field::Empty,
         );
+        // The deadline's own payload is the only place a correlation id can come from; when it
+        // does not carry the key (as a string, at the top level) the field stays empty.
+        if let Some(id) = record
+            .payload
+            .get(cfg.correlation_key.as_str())
+            .and_then(serde_json::Value::as_str)
+        {
+            span.record("correlation_id", id);
+        }
         async {
             let now = self.inner.clock.now();
             if let Some(late) = lateness_secs(now, Some(record.due_at)) {
