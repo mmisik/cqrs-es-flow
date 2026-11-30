@@ -363,6 +363,11 @@ const PINNED: &[(i64, &str, &str)] = &[
         "capture_unrepresentable_escapes",
         "76034023a70a19ac271c1b69dda9f4030dc45feee9d24f5531bdbf399df0ccba",
     ),
+    (
+        3,
+        "retention_and_erasure",
+        "df4c92f227a8406aa43be70fad5810d7c8396db3546adcbbc0fe385d984b471c",
+    ),
 ];
 
 const FROZEN: &str = "Released migrations are immutable: a database migrated by an earlier \

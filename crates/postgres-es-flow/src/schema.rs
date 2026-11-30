@@ -40,6 +40,11 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "capture_unrepresentable_escapes",
         sql: include_str!("../migrations/0002_capture_unrepresentable_escapes.sql"),
     },
+    Migration {
+        version: 3,
+        description: "retention_and_erasure",
+        sql: include_str!("../migrations/0003_retention_and_erasure.sql"),
+    },
 ];
 
 /// The transaction-level advisory lock key that serializes [`migrate`] across processes
