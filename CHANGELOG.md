@@ -54,6 +54,11 @@ and share a version.
   left" assertion, exercises erasure-then-recreate through `is_capture_conflict`, mid-workflow
   erasure, prune qualification/batching/no-op/transaction semantics. Semantics recorded in the
   README ("Retention and erasure") and `docs/notes/runtime.md` ("Erasure and retention").
+* **Migration 4 (`0004_prune_locking.sql`)** — `flow_prune_finished_instances_step` redefined
+  (same name, signature and return) so its batch SELECT takes `FOR NO KEY UPDATE` on the
+  candidate rows (held through the deletes) and picks them `ORDER BY updated_at`; see the
+  Fixed entry below for the operator-retry race this closes. Applied by `migrate`, shipped in
+  `MIGRATIONS`, checksum pinned with 1–3.
 
 * **`cqrs_es_flow::is_capture_conflict`** (new `erasure` module, with
   `CAPTURE_CONFLICT_MARKER` = `flow_capture_conflict:` and `CAPTURE_CONFLICT_SQLSTATE` =
@@ -151,6 +156,28 @@ and share a version.
   overrides). With the default key nothing changes. See `docs/notes/runtime.md`, "Spans".
 
 ### Fixed
+
+* **The finished-instance prune no longer deletes an instance the operator made live again**
+  (the 2026-11-30 review's P2-N1). A `failed` instance is not terminal from the operator's
+  point of view — `Operation::Retry` (`operate`) moves it back to `ready` — and `operate` takes
+  `FOR UPDATE` on the instance row, but the prune picked its batch with a plain `SELECT` (no
+  lock) and deleted by id: a retry that committed between the prune's batch SELECT and its
+  `DELETE FROM flow_sagas` got its live instance deleted mid-flight, together with the retry's
+  own history row (un-spending the operation id), with no error anywhere. New migration 4
+  (`0004_prune_locking.sql`, applied by `migrate`, shipped in `MIGRATIONS`, checksum pinned)
+  redefines `flow_prune_finished_instances_step` (same name, signature and return): the batch
+  SELECT now takes `FOR NO KEY UPDATE` on the candidate rows and holds it through the deletes,
+  and picks them `ORDER BY updated_at` so concurrent prune batches lock in the same order
+  (oldest first) instead of deadlocking. The prune and the operator serialize: a retry that
+  committed before the pick is seen (`ready` is not selected), a retry committing while the
+  pick runs is re-checked under the lock (EvalPlanQual) and skipped, and a retry arriving
+  behind the pick waits for the row lock and answers `NotFound` with its operation id never
+  consumed. Regression tests: `postgres-es-flow/tests/prune_locking.rs` drives both surviving
+  orders deterministically (the retry's commit waits for the prune to be observed blocked in
+  `pg_stat_activity`); the dead order cannot happen under the lock. The Worker needed none of
+  this (it never touches finished rows); `docs/notes/runtime.md` and the crate README now say
+  the locking argument covers the operator path, which the old "finished instances are
+  terminal" sentence wrongly excluded.
 
 * **A lone surrogate escape no longer makes an aggregate unwritable.** The events table stores
   `payload`/`metadata` as `json`, which keeps text verbatim — including the NUL escape

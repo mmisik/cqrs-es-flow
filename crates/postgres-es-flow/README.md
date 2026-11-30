@@ -438,14 +438,20 @@ your transaction instead. The options (`PruneOptions`, defaults shown):
   30 days is far above it).
 * `finished_after: Some(90 days)` — deletes finished instances (`completed`, `failed`,
   `cancelled`) whose `updated_at` is at least this old, with their `flow_history` rows and —
-  defensively — any `flow_waits` row. Finished instances are terminal: the due queue never
-  claims them, so a prune cannot fight the Worker. A wait row cannot outlive its instance
-  (every path out of `waiting`/timer-`ready` spends the row), so no live wait is ever touched.
-  Deleting a finished parent may leave a child's `parent_id`/`root_id` pointing at a deleted
-  id (informational columns, no foreign key).
+  defensively — any `flow_waits` row. Finished instances are terminal for the Worker (the due
+  queue never claims them), so a prune cannot fight it; they are **not** terminal for the
+  operator (`Retry` reanimates a `failed` instance), so the prune locks its batch: the batch
+  SELECT takes `FOR NO KEY UPDATE` on the candidate rows (migration 4), which serializes it
+  against `operate`'s `FOR UPDATE` — a retry that committed before the pick is seen (`ready`
+  is not selected), a retry committing while the pick runs is re-checked under the lock and
+  skipped, and a retry arriving behind the pick waits for the row lock and answers `NotFound`.
+  A wait row cannot outlive its instance (every path out of `waiting`/timer-`ready` spends the
+  row), so no live wait is ever touched. Deleting a finished parent may leave a child's
+  `parent_id`/`root_id` pointing at a deleted id (informational columns, no foreign key).
 * `batch_size: 1_000` — rows deleted per batch statement (a ctid-bounded `DELETE`; the SQL
   surface is `flow_prune_commands_step(cutoff, batch)` and
-  `flow_prune_finished_instances_step(cutoff, batch)`, one batch per call, for raw-SQL jobs).
+  `flow_prune_finished_instances_step(cutoff, batch)` (migration 4: the batch is picked under
+  `FOR NO KEY UPDATE`, oldest first), one batch per call, for raw-SQL jobs).
 * `max_batches: None` — bound on batch statements per call (counted across both jobs); `None`
   runs until both jobs are done. The report (`PruneReport`) carries the per-table counts, the
   number of batches and `complete` — `false` means the budget stopped the pass early; call
