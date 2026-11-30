@@ -154,9 +154,10 @@ effect. The code is deliberately not `23505`, which postgres-es turns into a ret
   before installation is not detected. Only a re-install with the option takes effect: the
   option is a trigger argument (raw `flow_install_capture` calls pass `'dedupe_commands'` in
   their options array).
-* Rows are kept forever. Prune `DELETE FROM flow_commands WHERE recorded_at < now() - interval
-  '30 days'` once no delivery can still be retried (the worker's retry window and lease are far
-  shorter); a pruned id can be accepted again.
+* Rows are kept until pruned: `postgres_es_flow::prune` (or the SQL
+  `flow_prune_commands_step`) deletes rows older than the configured age, default 30 days — far
+  above any retry window — once no delivery can still be retried. **A pruned id can be accepted
+  again**: that is the documented tradeoff of retention (see "Retention and erasure" below).
 * See the "Idempotency contract" in the [cqrs-es-flow README](https://crates.io/crates/cqrs-es-flow) for what is and
   is not covered.
 
@@ -222,11 +223,14 @@ the event. Three situations need to be known.
   COMMIT;
   ```
 
-  From Rust: `postgres_es_flow::forget_aggregate` with your transaction as the executor, or
-  `PgFlowStore::forget_aggregate` on the pool. Events of that aggregate that a subscription has
-  not yet consumed are never delivered afterwards. `flow_forget_aggregate` does not touch
-  `flow_commands`: a command id recorded there is still refused (`FLW01`) if the re-created
-  aggregate receives the same id again.
+  From Rust: `postgres_es_flow::forget_aggregate` (or `erase_aggregate`, the same erasure with
+  the per-table report) with your transaction as the executor, or `PgFlowStore::forget_aggregate`
+  on the pool. Since migration 3 `flow_forget_aggregate` erases the aggregate's rows in **every**
+  flow table (`flow_log`, `flow_waits`, `flow_commands`, its `flow_deadlines` and their history
+  — see "Retention and erasure" below), not only the log copy: the re-created aggregate's id is
+  writable, its ledger accepts its command ids again, and no command id of the erased aggregate
+  can raise `FLW01` any more. Events of that aggregate that a subscription has not yet consumed
+  are never delivered afterwards.
   Forget an aggregate only together with its events: if its events stay and it gets new ones,
   the next one has no predecessor in `flow_log` and the ordering guard parks the subscription.
 * **`TRUNCATE` of the events table.** `install_capture` also installs an `AFTER TRUNCATE`
@@ -343,28 +347,114 @@ What to do:
 
 ## Retention and erasure
 
-**`flow_log` is a second, permanent copy of every event's payload and metadata**, personal data
-included. Deleting an event from the postgres-es `events` table does not delete this copy, and
-nothing prunes it. The same goes for workflow data: `flow_sagas` holds each instance's state and its
-`wake` (the whole event that woke it), and `flow_history` keeps two rows per step with their details.
-`flow_commands` keeps ids only, no payloads.
+**The flow tables hold second, permanent copies of your data**, personal data included:
+`flow_log` copies every event's payload and metadata; `flow_sagas` holds each instance's state
+and its `wake` (the whole event that woke it); `flow_history` keeps the step history with their
+details; `flow_waits` arms the waits; `flow_deadlines` carries deadline payloads;
+`flow_commands` keeps the command ledger's ids (no payloads — but the aggregate id itself may be
+personal data). Deleting an event from the postgres-es `events` table deletes none of these.
+Migration 3 (`0003_retention_and_erasure.sql`) adds the erasure and pruning helpers; nothing
+else prunes anything.
 
-There are **no pruning helpers in 0.1**, apart from `flow_forget_aggregate` /
-`forget_aggregate` for `flow_log` and the `flow_commands` guidance above. To erase an aggregate
-(for example a GDPR erasure request):
+### Erasing an aggregate
 
-1. in one transaction, delete its `events` rows and call `forget_aggregate` (above);
-   if the forget is missed, the aggregate's id is unwritable until the copy is erased, and the
-   re-creation fails with the capture conflict that
-   [`cqrs_es_flow::is_capture_conflict`](https://docs.rs/cqrs-es-flow) recognises (see "What the
-   capture trigger does to your events" above);
-2. delete or anonymise the workflow instances that carry its data yourself (`flow_sagas.state`,
-   `flow_sagas.wake`, `flow_history.detail`, `flow_waits`);
-3. remember that handlers have already copied what they received into your own projections, and
-   backups contain all of it. A `PgViewHandler` row is erased with its ownership record, in one
-   transaction (see "Views" below):
-   `DELETE FROM order_view WHERE view_id = $1` and
-   `DELETE FROM flow_view_rows WHERE view_table = 'order_view' AND view_id = $1`.
+`flow_erase_aggregate(aggregate_type, aggregate_id)` deletes **every row one aggregate has in
+any flow table**, in the caller's transaction, and reports the per-table counts. From Rust:
+`postgres_es_flow::erase_aggregate(executor, type, id)` (or
+`PgFlowStore::erase_aggregate`), which returns an `AggregateErasure` with the counts. The
+coverage:
+
+| table           | what it holds for the aggregate              |
+|-----------------|----------------------------------------------|
+| `flow_log`      | the payload/metadata copy of every event     |
+| `flow_waits`    | armed waits and hints waiting ON the aggregate |
+| `flow_commands` | the ledger's command ids for it              |
+| `flow_deadlines`| the deadlines the aggregate owns, with payloads |
+| `flow_history`  | the history rows of those deadlines          |
+
+The SQL function deliberately does **not** touch the postgres-es `events` table (delete those
+rows yourself, in the same transaction), the workflow instances that may carry the subject's
+data (below), `flow_view_rows`-owned projection rows ("Views" above), `flow_checkpoints`
+(positions, no aggregate data) or anything outside the flow schema (your projections, search
+indexes, backups). Two per-aggregate slices the tables do not have, for the record: the
+checkpoints' `last_error` texts and history `detail` texts are app-supplied — review what your
+own errors put there.
+
+The full erasure of a subject, in one transaction:
+
+```sql
+BEGIN;
+DELETE FROM events WHERE aggregate_type = 'Customer' AND aggregate_id = 'c-42';
+SELECT * FROM flow_erase_aggregate('Customer', 'c-42');
+COMMIT;
+```
+
+If the erasure is missed, the aggregate's id is unwritable until the copy is erased: the
+re-creation fails with the capture conflict (SQLSTATE `FLW02`, marker
+`flow_capture_conflict:`) that
+[`cqrs_es_flow::is_capture_conflict`](https://docs.rs/cqrs-es-flow) recognises, and the remedy
+is exactly `flow_erase_aggregate` (see "What the capture trigger does to your events" above).
+`flow_forget_aggregate(type, id)` / `forget_aggregate` keep their old name and signature (the
+number of `flow_log` rows erased) but run the same full erasure since migration 3.
+
+### Erasing workflow instances (erase vs anonymise)
+
+Whether an erasure includes workflow instances is the caller's call — this library cannot know
+which instances carry the subject's data. An instance's data sits in `flow_sagas.state`,
+`initial_state` and `wake`, `flow_sagas.correlation_id` and `last_error`, its `flow_history`
+rows (error texts, operator reasons) and its `flow_waits` row.
+`flow_erase_instance(instance_id)` (`postgres_es_flow::erase_instance`) deletes all of them in
+the caller's transaction and reports the per-table counts. That removes the whole instance —
+the erase end of erase-vs-anonymise. To anonymise instead (keep the instance shell for the
+audit trail), update what you keep yourself, and delete the history rows
+(`DELETE FROM flow_history WHERE subject_id = $1`) — history detail is app data this library
+cannot rewrite for you.
+
+Two instance-side erasure semantics worth knowing:
+
+* An instance **waiting on the erased aggregate** loses its wait row: it can never be woken by
+  the erased aggregate's events again. Its own expiry still fires (`flow_sagas.run_at`), waking
+  it with `WaitExpired` — a consistent "the awaited event never happened" state. A wait without
+  an expiry never wakes; erase or terminate such instances in the erasure workflow.
+* Erasing a **live** (ready/running/waiting) instance drops it mid-flight: its claimed step
+  loses its row (`ClaimLost`) and commands it already sent may still land. Prefer finishing,
+  cancelling or restarting such an instance first.
+
+The erasure of the aggregate's deadlines above covers deadline rows whose owner is the
+aggregate; deadlines owned by other aggregates (or other owner types) are not touched.
+
+### Pruning
+
+Two jobs keep the tables that grow without erasure in check. There is **no built-in scheduler**:
+call `postgres_es_flow::prune(pool, &options)` from your job runner (a daily cadence is ample at
+the default ages) — every batch commits on its own, so an interrupted pass keeps its finished
+batches. `postgres_es_flow::prune_in_transaction(&mut *tx, &options)` runs the whole pass inside
+your transaction instead. The options (`PruneOptions`, defaults shown):
+
+* `commands_older_than: Some(30 days)` — deletes `flow_commands` rows recorded at least this
+  long ago. The ledger refuses a redelivered command id while its row is kept; **a pruned id
+  can be accepted again** — that is what retention means for the ledger, so keep the age far
+  above any retry window (the worker's backoff is capped and a step's attempts are bounded, so
+  30 days is far above it).
+* `finished_after: Some(90 days)` — deletes finished instances (`completed`, `failed`,
+  `cancelled`) whose `updated_at` is at least this old, with their `flow_history` rows and —
+  defensively — any `flow_waits` row. Finished instances are terminal: the due queue never
+  claims them, so a prune cannot fight the Worker. A wait row cannot outlive its instance
+  (every path out of `waiting`/timer-`ready` spends the row), so no live wait is ever touched.
+  Deleting a finished parent may leave a child's `parent_id`/`root_id` pointing at a deleted
+  id (informational columns, no foreign key).
+* `batch_size: 1_000` — rows deleted per batch statement (a ctid-bounded `DELETE`; the SQL
+  surface is `flow_prune_commands_step(cutoff, batch)` and
+  `flow_prune_finished_instances_step(cutoff, batch)`, one batch per call, for raw-SQL jobs).
+* `max_batches: None` — bound on batch statements per call (counted across both jobs); `None`
+  runs until both jobs are done. The report (`PruneReport`) carries the per-table counts, the
+  number of batches and `complete` — `false` means the budget stopped the pass early; call
+  again to continue.
+
+Pruning a pruned database again is a no-op (all zeros). Ages are measured against the wall
+clock at the call. What pruning does **not** cover: `flow_log` (permanent by design — it is
+erased per aggregate, above), running/waiting/ready instances, deadlines, checkpoints,
+`flow_view_rows`. Remember that backups contain everything pruning removed.
 
 ## Views: `PgViewHandler`
 
@@ -524,7 +614,10 @@ know, it stops with an error naming the version and changes nothing.
 The migrations are plain SQL, applied in order: `0001_initial.sql` creates the complete Flow
 schema in one transaction, `0002_capture_unrepresentable_escapes.sql` (migration 2) hardens the
 capture against the Unicode escapes `jsonb` cannot represent and marks the capture-conflict
-refusal with the `flow_capture_conflict:` marker.
+refusal with the `flow_capture_conflict:` marker, and
+`0003_retention_and_erasure.sql` (migration 3) adds the erasure across every flow table
+(`flow_erase_aggregate`, the full-coverage `flow_forget_aggregate`, `flow_erase_instance`) and
+the retention prune (`flow_prune_commands_step`, `flow_prune_finished_instances_step`).
 
 If you manage your schema with another tool (Flyway, `refinery`, `psql`, ...), take the scripts
 from `postgres_es_flow::MIGRATIONS` (an ordered slice of `version`, `description`, `sql`), apply
@@ -537,7 +630,7 @@ ledger, so `migrate` would try to apply them again. Later releases append migrat
 |---|---|
 | `src/schema.rs` | `migrate`, `MIGRATIONS`, the `flow_schema_migrations` ledger |
 | `migrations/0001_initial.sql` | Event log, capture and command ledgers, workflows, waits, deadlines, restore functions, and projection ownership |
-| `src/install.rs`, `src/forget.rs`, `src/restore.rs` | `install_capture`, `forget_aggregate`, `rebase_after_logical_restore`, `committed_head` |
+| `src/install.rs`, `src/forget.rs`, `src/prune.rs`, `src/restore.rs` | `install_capture`, `erase_aggregate` / `forget_aggregate` / `erase_instance`, `prune`, `rebase_after_logical_restore`, `committed_head` |
 | `src/view.rs` | `PgViewHandler` |
 | `src/log.rs` | gap-safe batch read with the ordering guard, peek |
 | `src/subscription.rs` | `PgTx`, `begin`, `wait_for_log`, failure bookkeeping |

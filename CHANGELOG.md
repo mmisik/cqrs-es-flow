@@ -11,6 +11,50 @@ and share a version.
 
 ### Added
 
+* **Erasure across every flow table, and retention pruning** (migration 3,
+  `0003_retention_and_erasure.sql`; closes the last §88.0 prerequisite of the
+  cqrs-es-flow migration). An erasure ("right to be forgotten") used to reach only the
+  `flow_log` copy; it now removes **every row one aggregate has in any flow table**, in the
+  caller's transaction, so it is atomic with the caller's own deletion of the aggregate's
+  events. The coverage of `flow_erase_aggregate(aggregate_type, aggregate_id)`: `flow_log`
+  (payloads and metadata), `flow_waits` (armed waits and hints whose target is the aggregate),
+  `flow_commands` (the ledger's ids for it), `flow_deadlines` (the deadlines the aggregate
+  owns, payloads included) and the `flow_history` rows of those deadlines. It deliberately does
+  not touch the events table, the workflow instances (below), `flow_view_rows`-owned
+  projection rows, the checkpoints or anything outside the flow schema. From Rust:
+  `postgres_es_flow::erase_aggregate(executor, type, id)` returns an `AggregateErasure` with
+  the per-table counts (free function, works on the caller's transaction, plus a
+  `PgFlowStore` method); `forget_aggregate` / `flow_forget_aggregate` keep their name,
+  signature and `flow_log`-row return but run the same full erasure, so the capture conflict's
+  remedy (`cqrs_es_flow::is_capture_conflict`) and the trigger's hint stay stable. New
+  instance-side half: `flow_erase_instance(instance_id)` /
+  `postgres_es_flow::erase_instance` deletes one workflow instance's `flow_sagas` row (state,
+  wake, correlation id, last error), its `flow_waits` row and its `flow_history` rows — the
+  minimal, explicit support for anonymising the instances that carried a subject's data.
+  Mid-workflow semantics are documented and tested: a wait on the erased aggregate is deleted
+  (the instance can never be woken by the erased events again) while the instance's own expiry
+  still fires with `WaitExpired`; erasing a live instance drops it mid-flight (`ClaimLost`).
+* **`postgres_es_flow::prune` / `prune_in_transaction`** (new `prune` module) with
+  `PruneOptions` (`#[non_exhaustive]`, `Default` + `with_*`: `commands_older_than` 30 days,
+  `finished_after` 90 days, `batch_size` 1,000, `max_batches` unbounded) and a bounded
+  `PruneReport` (per-table counts, batches, `complete`). Removes `flow_commands` rows older
+  than the configured age — **a pruned id can be accepted again**, the documented retention
+  tradeoff (keep the age far above any retry window) — and finished instances
+  (`completed`/`failed`/`cancelled`) past the audit-retention age together with their history
+  and, defensively, any wait row. Each batch is one ctid-bounded `DELETE` statement
+  (`flow_prune_commands_step` / `flow_prune_finished_instances_step` in migration 3, callable
+  from raw SQL): on a pool every batch commits on its own, inside a transaction the pass is
+  atomic; `max_batches` bounds a pass and `complete` reports whether it finished. Pruning
+  cannot fight the Worker (finished instances are never claimed; a wait row cannot outlive its
+  instance, so no live wait is touched — verified in tests) and a pruned database prunes again
+  as a no-op. No built-in scheduler by design: drive it from a job runner; cadence documented
+  in the README. New partial index `flow_sagas_finished` (the batch scan) and
+  `flow_deadlines_owner` (the erasure's deadline branch). Tests:
+  `crates/postgres-es-flow/tests/retention.rs` enumerates every flow table in the "no copy
+  left" assertion, exercises erasure-then-recreate through `is_capture_conflict`, mid-workflow
+  erasure, prune qualification/batching/no-op/transaction semantics. Semantics recorded in the
+  README ("Retention and erasure") and `docs/notes/runtime.md` ("Erasure and retention").
+
 * **`cqrs_es_flow::is_capture_conflict`** (new `erasure` module, with
   `CAPTURE_CONFLICT_MARKER` = `flow_capture_conflict:` and `CAPTURE_CONFLICT_SQLSTATE` =
   `FLW02`): recognises the capture trigger's refusal of an event whose
