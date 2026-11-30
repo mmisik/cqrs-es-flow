@@ -8,7 +8,11 @@
 //! free: subscription transactions buffer every write and apply it atomically on commit (a
 //! dropped transaction leaves no trace), claims are fenced by token, and operator actions are
 //! idempotent by operation id. Semantics that backends must match are listed in
-//! `docs/notes/runtime.md`.
+//! `docs/notes/runtime.md`. One of them is timestamp precision: every timestamp the store
+//! keeps (`created_at`, `updated_at`, `run_at`, deadline `due_at`, log stamps) is truncated to
+//! a whole microsecond — the precision the Postgres backend's own binds carry
+//! (`store::query::stored_instant`) — so both backends store, order and filter identical instants no
+//! matter how fine the input clock ticks.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,6 +33,7 @@ use crate::deadline::{COMMAND_ID_KEY, RawDeadlineKey, ScheduledDeadline};
 use crate::error::FlowError;
 use crate::idempotency::DuplicateCommand;
 use crate::log::{LogEvent, LogPosition};
+use crate::store::stored_instant;
 use crate::store::{
     Claim, DeadlineRecord, DeadlineStatus, DeliveryRecord, DueItem, DueRoutes, FailureOutcome,
     FlowStore, HistoryEntry, InstanceCounts, InstanceCursor, InstanceFilter, InstanceMeta,
@@ -209,7 +214,9 @@ impl MemState {
             attempts: 0,
             transitions: 0,
             polls: 0,
-            run_at: Some(req.run_at),
+            // Stored timestamps are microsecond instants (what the Postgres binds carry);
+            // `now` was truncated when the transaction committed.
+            run_at: Some(stored_instant(req.run_at)),
             correlation_id: req.correlation_id,
             parent_id: req.parent_id,
             root_id: req.parent_id.map(|p| {
@@ -255,17 +262,18 @@ impl MemState {
         now: DateTime<Utc>,
     ) -> ScheduledDeadline {
         let id = req.key.stable_id();
+        let due_at = stored_instant(req.due_at);
         let generation = match self.deadlines.get_mut(&id) {
             Some(row) => {
                 let generation = generation_hint.max(row.rec.generation + 1);
                 row.rec.generation = generation;
                 row.rec.round = 0;
-                row.rec.due_at = req.due_at;
+                row.rec.due_at = due_at;
                 row.rec.payload = req.payload;
                 row.rec.status = DeadlineStatus::Scheduled;
                 row.rec.attempts = 0;
                 row.rec.last_error = None;
-                row.run_at = req.due_at;
+                row.run_at = due_at;
                 // The claim token is deliberately kept: a worker still delivering the old
                 // generation finishes into a recorded no-op instead of overwriting this.
                 row.claimed_until = None;
@@ -280,13 +288,13 @@ impl MemState {
                             key: req.key,
                             generation: 1,
                             round: 0,
-                            due_at: req.due_at,
+                            due_at,
                             payload: req.payload,
                             status: DeadlineStatus::Scheduled,
                             attempts: 0,
                             last_error: None,
                         },
-                        run_at: req.due_at,
+                        run_at: due_at,
                         claim_token: None,
                         claimed_until: None,
                     },
@@ -294,7 +302,6 @@ impl MemState {
                 1
             }
         };
-        let due_at = req.due_at;
         self.history(
             now,
             id,
@@ -473,7 +480,7 @@ impl MemFlowStore {
             .map(SerializedEvent::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| AggregateError::UnexpectedError(Box::new(e)))?;
-        let at = self.shared.clock.now();
+        let at = stored_instant(self.shared.clock.now());
         self.shared.lock().append(serialized, at);
         self.shared.log_signal.send_modify(|v| *v += 1);
         Ok(())
@@ -623,6 +630,8 @@ impl FlowStore for MemFlowStore {
         lease: Duration,
         routes: &'a DueRoutes,
     ) -> BoxFuture<'a, Result<Vec<DueItem>, FlowError>> {
+        // Stamps stored below are microsecond instants (see `store::query::stored_instant`).
+        let now = stored_instant(now);
         let mut st = self.shared.lock();
         let mut due: Vec<(DateTime<Utc>, bool, Uuid)> = Vec::new();
         for (id, row) in &st.workflows {
@@ -722,7 +731,7 @@ impl FlowStore for MemFlowStore {
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, Result<(), FlowError>> {
         let mut st = self.shared.lock();
-        ready(finish_step(&mut st, claim, record, now))
+        ready(finish_step(&mut st, claim, record, stored_instant(now)))
     }
 
     fn finish_delivery(
@@ -732,7 +741,7 @@ impl FlowStore for MemFlowStore {
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, Result<(), FlowError>> {
         let mut st = self.shared.lock();
-        ready(finish_delivery(&mut st, claim, record, now))
+        ready(finish_delivery(&mut st, claim, record, stored_instant(now)))
     }
 
     fn instance(&self, id: Uuid) -> BoxFuture<'_, Result<Option<WorkflowRecord>, FlowError>> {
@@ -759,7 +768,7 @@ impl FlowStore for MemFlowStore {
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, Result<OperationOutcome, FlowError>> {
         let mut st = self.shared.lock();
-        ready(operate(&mut st, action, now))
+        ready(operate(&mut st, action, stored_instant(now)))
     }
 
     fn history(
@@ -923,14 +932,14 @@ fn finish_step(
                 }
                 NextRun::At { at, wake_on } => {
                     meta.status = WorkflowStatus::Ready;
-                    meta.run_at = Some(at);
+                    meta.run_at = Some(stored_instant(at));
                     row.wake = Wake::Timer;
                     arm = wake_on.map(|on| (on, WaitKind::Hint));
                     "timer"
                 }
                 NextRun::Wait { on, until } => {
                     meta.status = WorkflowStatus::Waiting;
-                    meta.run_at = until;
+                    meta.run_at = until.map(stored_instant);
                     row.wake = Wake::WaitExpired;
                     arm = Some((on, WaitKind::Wait));
                     "wait"
@@ -976,7 +985,7 @@ fn finish_step(
         }
         StepRecord::Retry { error, run_at } => {
             meta.status = WorkflowStatus::Ready;
-            meta.run_at = Some(run_at);
+            meta.run_at = Some(stored_instant(run_at));
             meta.last_error = Some(error.clone());
             st.history(
                 now,
@@ -1077,8 +1086,8 @@ fn finish_delivery(
         }
         DeliveryRecord::Rescheduled { due_at, .. } => {
             row.rec.status = DeadlineStatus::Scheduled;
-            row.rec.due_at = due_at;
-            row.run_at = due_at;
+            row.rec.due_at = stored_instant(due_at);
+            row.run_at = stored_instant(due_at);
             row.rec.attempts = 0;
             row.rec.round += 1;
             (
@@ -1088,7 +1097,7 @@ fn finish_delivery(
         }
         DeliveryRecord::Retry { error, run_at, .. } => {
             row.rec.status = DeadlineStatus::Scheduled;
-            row.run_at = run_at;
+            row.run_at = stored_instant(run_at);
             row.rec.last_error = Some(error.clone());
             (
                 "deadline.retry",
@@ -1386,7 +1395,9 @@ impl SubscriptionTx for MemTx {
     }
 
     fn commit(mut self: Box<Self>) -> BoxFuture<'static, Result<(), FlowError>> {
-        let now = self.now;
+        // Stored timestamps are microsecond instants (see `store::query::stored_instant`):
+        // the same spawn begun at `T` stores the same `created_at` here and on Postgres.
+        let now = stored_instant(self.now);
         let mut st = self.shared.lock();
         for op in std::mem::take(&mut self.ops) {
             match op {

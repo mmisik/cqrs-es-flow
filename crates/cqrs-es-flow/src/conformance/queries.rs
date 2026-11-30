@@ -242,6 +242,191 @@ pub async fn list_filters_by_workflow_status_and_time<H: Harness>(h: &H) {
     }
 }
 
+/// Whether `id` is listed with `created_at < until` / `created_at >= from` /
+/// `updated_at < until` / `updated_at >= from`.
+async fn listed_created_until<H: Harness>(h: &H, until: DateTime<Utc>, id: Uuid) -> bool {
+    h.store()
+        .list_instances(&InstanceFilter::default().with_created_until(until))
+        .await
+        .expect("list_instances")
+        .instances
+        .iter()
+        .any(|m| m.id == id)
+}
+
+async fn listed_created_from<H: Harness>(h: &H, from: DateTime<Utc>, id: Uuid) -> bool {
+    h.store()
+        .list_instances(&InstanceFilter::default().with_created_from(from))
+        .await
+        .expect("list_instances")
+        .instances
+        .iter()
+        .any(|m| m.id == id)
+}
+
+async fn listed_updated_until<H: Harness>(h: &H, until: DateTime<Utc>, id: Uuid) -> bool {
+    h.store()
+        .list_instances(&InstanceFilter::default().with_updated_until(until))
+        .await
+        .expect("list_instances")
+        .instances
+        .iter()
+        .any(|m| m.id == id)
+}
+
+async fn listed_updated_from<H: Harness>(h: &H, from: DateTime<Utc>, id: Uuid) -> bool {
+    h.store()
+        .list_instances(&InstanceFilter::default().with_updated_from(from))
+        .await
+        .expect("list_instances")
+        .instances
+        .iter()
+        .any(|m| m.id == id)
+}
+
+/// Timestamps are microsecond instants: a spawn at a sub-microsecond time stores the truncated
+/// microsecond the Postgres backend's own bind carries, a bound with sub-microsecond precision
+/// answers exactly what the microsecond-stored values say (it is bound truncated, too), two
+/// instances spawned within the same microsecond tie into id order, and `matches` agrees with
+/// the listing everywhere. On the mem store this checks the truncation (`stored_instant`); on
+/// Postgres it pins the SQL against the definition (the 2026-11-30 review's P3-N1).
+pub async fn list_filters_compare_microsecond_instants<H: Harness>(h: &H) {
+    use chrono::TimeZone;
+
+    let store = h.store();
+    let base = now(h).timestamp();
+    // `T = 00:00:00.000000900`: the bind truncates it to `.000000`, on both backends.
+    let t = Utc.timestamp_opt(base, 900).single().unwrap();
+    let at = |secs: i64, nanos: u32| Utc.timestamp_opt(secs, nanos).single().unwrap();
+    // `spawned` is due one second later (so it can be claimed below); `other` runs far out so
+    // only `spawned` is ever due.
+    let spawned = spawn_at(h, t, "conformance", t + secs(1)).await;
+
+    // The stored instant is the truncated one on every backend.
+    let meta = store
+        .list_instances(&InstanceFilter::default())
+        .await
+        .expect("list_instances")
+        .instances
+        .into_iter()
+        .find(|m| m.id == spawned)
+        .expect("the spawned instance is listed");
+    assert_eq!(
+        meta.created_at,
+        at(base, 0),
+        "spawned at 900 ns, stored as the truncated microsecond the bind carries"
+    );
+
+    // Exclusive until-bounds at nanosecond precision: every bound that truncates into the
+    // stored microsecond excludes it (`0 us < 0 us` is false), every bound that truncates
+    // above it includes it. On Postgres this is the raw `stored < bound` with both truncated;
+    // `matches` is the same answer.
+    for nanos in [900, 950] {
+        assert!(
+            !listed_created_until(h, at(base, nanos), spawned).await,
+            "created_until = +{nanos} ns must exclude an instance stored at +0 us"
+        );
+    }
+    for nanos in [1_000, 1_100, 1_500, 2_000] {
+        assert!(
+            listed_created_until(h, at(base, nanos), spawned).await,
+            "created_until = +{nanos} ns must include an instance stored at +0 us"
+        );
+    }
+    for nanos in [950, 1_000, 1_100] {
+        let filter = InstanceFilter::default().with_created_until(at(base, nanos));
+        assert_eq!(
+            filter.matches(&meta),
+            listed_created_until(h, at(base, nanos), spawned).await,
+            "matches agrees with the listing at created_until = +{nanos} ns"
+        );
+    }
+
+    // Inclusive from-bounds, the same microsecond boundary the other way round.
+    for nanos in [900, 950] {
+        assert!(
+            listed_created_from(h, at(base, nanos), spawned).await,
+            "created_from = +{nanos} ns must include an instance stored at +0 us"
+        );
+    }
+    for nanos in [1_000, 1_100] {
+        assert!(
+            !listed_created_from(h, at(base, nanos), spawned).await,
+            "created_from = +{nanos} ns must exclude an instance stored at +0 us"
+        );
+    }
+
+    // Two instances spawned within the same microsecond share their stored `created_at`, so
+    // they tie into `(created_at, id)` order - newest first means the larger id first.
+    let other = spawn_at(h, t, "conformance", t + secs(1_000)).await;
+    let first = store
+        .list_instances(&InstanceFilter::default())
+        .await
+        .expect("list_instances")
+        .instances;
+    assert_eq!(first.len(), 2, "both same-microsecond instances are listed");
+    assert_eq!(
+        first[0].created_at, first[1].created_at,
+        "the two spawns share the stored microsecond"
+    );
+    let (a, b) = (first[0].id, first[1].id);
+    assert_eq!(
+        a,
+        std::cmp::max(a, b),
+        "within the tie the listing is id-descending"
+    );
+    assert!(
+        (a == spawned && b == other) || (a == other && b == spawned),
+        "the listed pair is the two spawns"
+    );
+
+    // The updated window behaves the same: claim at `u = ..000000700` and complete, so
+    // `updated_at` stores `..000000` (700 ns truncate), and the same bounds decide.
+    let u = at(base + 5, 700);
+    let (claim, _, _) = claim_workflow(h, u).await;
+    assert_eq!(
+        claim.id, spawned,
+        "the instance is due (run_at one second out)"
+    );
+    store
+        .finish_step(claim, StepRecord::Completed, u)
+        .await
+        .expect("finish_step");
+    let meta = store
+        .list_instances(&InstanceFilter::default())
+        .await
+        .expect("list_instances")
+        .instances
+        .into_iter()
+        .find(|m| m.id == spawned)
+        .expect("still listed");
+    assert_eq!(
+        meta.updated_at,
+        at(base + 5, 0),
+        "updated at 700 ns, stored as the truncated microsecond the bind carries"
+    );
+    assert!(
+        !listed_updated_until(h, at(base + 5, 700), spawned).await,
+        "updated_until = +700 ns excludes an instance stored at +0 us"
+    );
+    assert!(
+        listed_updated_until(h, at(base + 5, 1_000), spawned).await,
+        "updated_until = +1 us includes an instance stored at +0 us"
+    );
+    assert!(
+        listed_updated_until(h, at(base + 5, 1_100), spawned).await,
+        "updated_until = +1_100 ns includes an instance stored at +0 us"
+    );
+    assert!(
+        !listed_updated_from(h, at(base + 5, 1_000), spawned).await,
+        "updated_from = +1 us excludes an instance stored at +0 us"
+    );
+    assert!(
+        !listed_updated_from(h, at(base + 5, 1_100), spawned).await,
+        "updated_from = +1_100 ns excludes an instance stored at +0 us"
+    );
+}
+
 /// The operator view: envelope, step state, the wake as a payload-free kind, history bounded
 /// and `detail`-free unless asked.
 pub async fn instance_view_reports_state_wake_kind_and_redacts_history<H: Harness>(h: &H) {

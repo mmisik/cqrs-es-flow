@@ -157,6 +157,28 @@ and share a version.
 
 ### Fixed
 
+* **Instance-query time filters mean the same thing on both backends below one microsecond**
+  (the 2026-11-30 review's P3-N1). chrono hands timestamps around at nanosecond precision,
+  but the Postgres backend binds them as whole microseconds — sqlx truncates sub-microsecond
+  nanoseconds before the server sees the value — so a `timestamptz` column stored a slightly
+  different instant than the mem store kept, and a caller-supplied bound was compared as the
+  raw nanos on mem but as truncated micros on Postgres: a spawn at `T = ..000000900` listed
+  for `created_until = T + 50 ns` on mem and did not on Postgres, inside a one-microsecond
+  window per bound (the same for the `updated_*` windows and the tie-break of the ordering).
+  **Microseconds are now the canonical precision of the instance timestamps**: the mem store
+  truncates every timestamp it stores — `created_at`, `updated_at`, `run_at`, the deadlines'
+  `due_at`, the log stamps — exactly the way the bind does, and `InstanceFilter::matches` (the
+  one definition of the filter semantics) reads stored instants and filter bounds at that
+  precision. Both backends now store, order and answer filters identically down to the
+  nanosecond of the input, and two instances stamped within the same microsecond tie into
+  `(created_at, id)` order on mem exactly as they always did on Postgres. Real bounds
+  (database-read timestamps, client input truncated to millis) never sat in the affected
+  window, but the documented "the filter semantics have one definition" claim now holds
+  everywhere. Conformance check `list_filters_compare_microsecond_instants` pins the semantics
+  on both stores; `postgres-es-flow/tests/timestamp_parity.rs` is the cross-store regression
+  test, unit tests on `InstanceFilter::matches` pin the truncation. The stance is recorded in
+  `docs/notes/runtime.md`, "Instance queries".
+
 * **The finished-instance prune no longer deletes an instance the operator made live again**
   (the 2026-11-30 review's P2-N1). A `failed` instance is not terminal from the operator's
   point of view — `Operation::Retry` (`operate`) moves it back to `ready` — and `operate` takes
