@@ -19,7 +19,8 @@
 //! workflow tables hold instance state, armed waits, deadline payloads and history detail.
 //! Erasure and retention are first-class: [`erase_aggregate`] deletes an aggregate's rows in
 //! **every** flow table (the full-coverage [`forget_aggregate`] keeps its old signature), and
-//! [`erase_instance`] erases one workflow instance's rows. See the README,
+//! [`erase_instance`] erases one workflow instance's rows; [`prune`] removes aged
+//! `flow_commands` rows and finished instances on a schedule you drive. See the README,
 //! "Retention and erasure".
 //!
 //! Requires PostgreSQL 13 or later. Do not combine with postgres-es 0.5's snapshot store under
@@ -49,6 +50,7 @@ mod control;
 mod forget;
 pub mod install;
 mod log;
+mod prune;
 mod query;
 mod queue;
 mod restore;
@@ -67,6 +69,7 @@ pub use forget::{
     AggregateErasure, InstanceErasure, erase_aggregate, erase_instance, forget_aggregate,
 };
 pub use install::{CaptureOptions, install_capture};
+pub use prune::{PruneOptions, PruneReport, prune, prune_in_transaction};
 pub use restore::{RebaseReport, rebase_after_logical_restore, restored_from_another_cluster};
 pub use schema::{MIGRATE_LOCK_KEY, MIGRATIONS, Migration, migrate};
 pub use store::{PgFlowStore, PgFlowStoreOptions};
