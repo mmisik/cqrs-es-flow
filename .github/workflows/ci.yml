@@ -57,8 +57,12 @@ jobs:
           --health-timeout 2s --health-retries 20
     env:
       DATABASE_URL: postgres://flow:flow@localhost:5432/flow
+      # trybuild snapshots include rustc's rendered diagnostics.
+      RUSTUP_TOOLCHAIN: "1.96.0"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
