@@ -9,7 +9,16 @@ and share a version.
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-11-30
+
 ### Added
+
+* Per-send command metadata on `Handle` and `StepCtx`, plus composable
+  `Handle::and_metadata`: additional metadata overrides earlier hooks, reserved
+  `flow.*` keys are scrubbed, and flow-owned identifiers are stamped last.
+* Read-only Postgres schema inspection: `verify`, `status`, `SchemaDrift`,
+  and `SchemaStatus`. Migration 0005 adds the capture-status SQL helper;
+  the four previously shipped migrations remain unchanged.
 
 * **Erasure across every flow table, and retention pruning** (migration 3,
   `0003_retention_and_erasure.sql`; closes the last §88.0 prerequisite of the
@@ -156,6 +165,8 @@ and share a version.
   overrides). With the default key nothing changes. See `docs/notes/runtime.md`, "Spans".
 
 ### Fixed
+
+* Set the workspace repository URL to `https://github.com/mmisik/cqrs-es-flow`.
 
 * **Instance-query time filters mean the same thing on both backends below one microsecond**
   (the 2026-11-30 review's P3-N1). chrono hands timestamps around at nanosecond precision,

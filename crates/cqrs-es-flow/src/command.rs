@@ -24,10 +24,11 @@
 //! ones:
 //!
 //! 1. an empty map;
-//! 2. the handle's hook ([`Handle::with_metadata`]), after which every key that starts with
-//!    `flow.` is removed (with a `tracing` warning, target `cqrs_es_flow::command`): an
-//!    application cannot forge flow's keys;
-//! 3. flow's own keys for the path. Every [`Handle`] send adds [`WRITE_ID_KEY`] (a fresh id
+//! 2. the handle's hook ([`Handle::with_metadata`]);
+//! 3. per-send extra metadata, when provided, overrides the hook. Every key starting with
+//!    `flow.` is removed from the combined application metadata, with one warning per key
+//!    (target `cqrs_es_flow::command`);
+//! 4. flow's own keys for the path. Every [`Handle`] send adds [`WRITE_ID_KEY`] (a fresh id
 //!    that names this one write, so a read-your-writes wait can find exactly its events; it is
 //!    returned in [`Sent::write_id`]). [`Handle::send`] and [`Handle::send_to`] add nothing else,
 //!    so they are not deduplicated. [`Handle::send_with_id`] and [`Handle::send_to_with_id`]
@@ -188,6 +189,20 @@ impl<A: Aggregate + 'static> Handle<A> {
         self
     }
 
+    /// Chains `hook` after the existing hook. Its changes take precedence on conflicts.
+    /// Unlike this method, [`with_metadata`](Self::with_metadata) replaces an earlier hook.
+    #[must_use]
+    pub fn and_metadata(mut self, hook: MetadataHook) -> Self {
+        self.hook = Some(match self.hook.take() {
+            Some(previous) => Arc::new(move |metadata| {
+                previous(metadata);
+                hook(metadata);
+            }),
+            None => hook,
+        });
+        self
+    }
+
     /// Sends a plain command to `aggregate_id`.
     ///
     /// No `flow.command_id` is added, so the send is not deduplicated and
@@ -199,11 +214,24 @@ impl<A: Aggregate + 'static> Handle<A> {
         aggregate_id: &str,
         command: A::Command,
     ) -> Result<Sent, AggregateError<A::Error>> {
+        self.send_to_with_metadata(aggregate_id, command, HashMap::new())
+            .await
+    }
+
+    /// Like [`send_to`](Self::send_to), with application metadata for this send only.
+    /// `extra` overrides the hook; reserved `flow.` keys are warned and removed before
+    /// flow's own keys are added.
+    pub async fn send_to_with_metadata(
+        &self,
+        aggregate_id: &str,
+        command: A::Command,
+        extra: HashMap<String, String>,
+    ) -> Result<Sent, AggregateError<A::Error>> {
         let write = Uuid::new_v4();
-        let metadata = self.metadata(HashMap::from([(
-            WRITE_ID_KEY.to_owned(),
-            write.to_string(),
-        )]));
+        let metadata = self.metadata_with_extra(
+            extra,
+            HashMap::from([(WRITE_ID_KEY.to_owned(), write.to_string())]),
+        );
         self.dispatch
             .execute(aggregate_id, command, metadata)
             .await?;
@@ -225,22 +253,40 @@ impl<A: Aggregate + 'static> Handle<A> {
     where
         A::Error: 'static,
     {
+        self.send_to_with_id_and_metadata(aggregate_id, command, command_id, HashMap::new())
+            .await
+    }
+
+    /// Like [`send_to_with_id`](Self::send_to_with_id), with per-send `extra` overriding the
+    /// hook. Reserved `flow.` keys are warned and removed before flow's own keys are added.
+    pub async fn send_to_with_id_and_metadata(
+        &self,
+        aggregate_id: &str,
+        command: A::Command,
+        command_id: Uuid,
+        extra: HashMap<String, String>,
+    ) -> Result<Sent, AggregateError<A::Error>>
+    where
+        A::Error: 'static,
+    {
         let write = Uuid::new_v4();
         let flow = HashMap::from([
             (COMMAND_ID_KEY.to_owned(), command_id.to_string()),
             (WRITE_ID_KEY.to_owned(), write.to_string()),
         ]);
-        let executed = self.send_stamped(aggregate_id, command, flow).await?;
+        let executed = self
+            .send_stamped(aggregate_id, command, extra, flow)
+            .await?;
         Ok(Sent::new(A::TYPE, aggregate_id, executed).with_write_id(write))
     }
 
-    /// Sends with flow's metadata `flow` (which carries a command id) merged over the hook's,
-    /// and maps a duplicate commit, or an [`AlreadyDone`](crate::AlreadyDone) rejection, to
-    /// [`Executed::Duplicate`].
+    /// Merges the hook and extra application metadata, scrubs reserved keys, then stamps
+    /// flow metadata and classifies duplicate outcomes.
     pub(crate) async fn send_stamped(
         &self,
         aggregate_id: &str,
         command: A::Command,
+        extra: HashMap<String, String>,
         flow: HashMap<String, String>,
     ) -> Result<Executed, AggregateError<A::Error>>
     where
@@ -250,28 +296,33 @@ impl<A: Aggregate + 'static> Handle<A> {
             flow.contains_key(COMMAND_ID_KEY),
             "commands sent without `{COMMAND_ID_KEY}` cannot be deduplicated"
         );
-        let metadata = self.metadata(flow);
+        let metadata = self.metadata_with_extra(extra, flow);
         classify(self.dispatch.execute(aggregate_id, command, metadata).await)
     }
 
-    /// The metadata of a send: the hook's (without `flow.` keys), then `flow` over it.
-    fn metadata(&self, flow: HashMap<String, String>) -> HashMap<String, String> {
+    /// The hook and extra application metadata are scrubbed, then flow metadata is applied.
+    fn metadata_with_extra(
+        &self,
+        extra: HashMap<String, String>,
+        flow: HashMap<String, String>,
+    ) -> HashMap<String, String> {
         let mut metadata = HashMap::new();
         if let Some(hook) = &self.hook {
             hook(&mut metadata);
-            metadata.retain(|key, _| {
-                let reserved = key.starts_with("flow.");
-                if reserved {
-                    tracing::warn!(
-                        target: "cqrs_es_flow::command",
-                        key = %key,
-                        aggregate = A::TYPE,
-                        "a metadata hook set a reserved `flow.` key; it was dropped"
-                    );
-                }
-                !reserved
-            });
         }
+        metadata.extend(extra);
+        metadata.retain(|key, _| {
+            let reserved = key.starts_with("flow.");
+            if reserved {
+                tracing::warn!(
+                    target: "cqrs_es_flow::command",
+                    key = %key,
+                    aggregate = A::TYPE,
+                    "application metadata set a reserved `flow.` key; it was dropped"
+                );
+            }
+            !reserved
+        });
         metadata.extend(flow);
         metadata
     }
@@ -286,6 +337,31 @@ where
     pub async fn send(&self, command: A::Command) -> Result<Sent, AggregateError<A::Error>> {
         let id = command.aggregate_id();
         self.send_to(&id, command).await
+    }
+
+    /// [`send_to_with_metadata`](Self::send_to_with_metadata), routed by the command.
+    pub async fn send_with_metadata(
+        &self,
+        command: A::Command,
+        extra: HashMap<String, String>,
+    ) -> Result<Sent, AggregateError<A::Error>> {
+        let id = command.aggregate_id();
+        self.send_to_with_metadata(&id, command, extra).await
+    }
+
+    /// [`send_to_with_id_and_metadata`](Self::send_to_with_id_and_metadata), routed by the command.
+    pub async fn send_with_id_and_metadata(
+        &self,
+        command: A::Command,
+        command_id: Uuid,
+        extra: HashMap<String, String>,
+    ) -> Result<Sent, AggregateError<A::Error>>
+    where
+        A::Error: 'static,
+    {
+        let id = command.aggregate_id();
+        self.send_to_with_id_and_metadata(&id, command, command_id, extra)
+            .await
     }
 
     /// `send_to_with_id(&command.aggregate_id(), command, command_id)`.

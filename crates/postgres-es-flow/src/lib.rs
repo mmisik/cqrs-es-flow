@@ -57,6 +57,7 @@ mod restore;
 mod schema;
 mod store;
 mod subscription;
+mod verify;
 mod view;
 mod writes;
 
@@ -74,6 +75,7 @@ pub use restore::{RebaseReport, rebase_after_logical_restore, restored_from_anot
 pub use schema::{MIGRATE_LOCK_KEY, MIGRATIONS, Migration, migrate};
 pub use store::{PgFlowStore, PgFlowStoreOptions};
 pub use subscription::PgTx;
+pub use verify::{SchemaDrift, SchemaMigrationStatus, SchemaStatus, status, verify};
 pub use view::PgViewHandler;
 
 /// The batch read and the lock-free peek, for plan tests. Not public API.

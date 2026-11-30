@@ -155,7 +155,15 @@ impl StepCtx {
     /// Like [`command_metadata`](Self::command_metadata) for the `n`-th command of a step
     /// sending several (see [`command_id_for`](Self::command_id_for)).
     pub fn command_metadata_for(&self, n: u32) -> HashMap<String, String> {
-        let mut m = HashMap::from([
+        let mut m = self.system_metadata_for(n);
+        if let Some(c) = &self.correlation_id {
+            m.insert(self.correlation_key.clone(), c.clone());
+        }
+        m
+    }
+
+    fn system_metadata_for(&self, n: u32) -> HashMap<String, String> {
+        HashMap::from([
             (
                 COMMAND_ID_KEY.to_owned(),
                 self.command_id_for(n).to_string(),
@@ -163,11 +171,7 @@ impl StepCtx {
             ("flow.saga".to_owned(), self.workflow.to_owned()),
             ("flow.instance_id".to_owned(), self.instance_id.to_string()),
             ("flow.step".to_owned(), self.step.clone()),
-        ]);
-        if let Some(c) = &self.correlation_id {
-            m.insert(self.correlation_key.clone(), c.clone());
-        }
-        m
+        ])
     }
 
     /// Executes the step's first command on `aggregate_id`, stamped with
@@ -248,6 +252,42 @@ impl StepCtx {
         self.nth(0).send_to(handle, aggregate_id, command).await
     }
 
+    /// Like [`send`](Self::send), with per-send application metadata.
+    ///
+    /// Precedence is handle hook, stored correlation ID, `extra`, then flow's system keys.
+    /// Reserved `flow.` application keys are removed with a warning per key. The stored
+    /// correlation ID comes from the workflow start (explicitly or inherited); a waking
+    /// event's correlation ID is only a tracing fallback and is not propagated here. No other
+    /// waking-event metadata is copied. The configured correlation key defaults to
+    /// `correlation_id`.
+    pub async fn send_with_metadata<C: Command>(
+        &self,
+        handle: &Handle<C::Aggregate>,
+        command: C,
+        extra: HashMap<String, String>,
+    ) -> Result<Executed, AggregateError<<C::Aggregate as Aggregate>::Error>>
+    where
+        <C::Aggregate as Aggregate>::Error: 'static,
+    {
+        self.nth(0).send_with_metadata(handle, command, extra).await
+    }
+
+    /// Like [`send_with_metadata`](Self::send_with_metadata), with an explicit aggregate ID.
+    pub async fn send_to_with_metadata<A: Aggregate + 'static>(
+        &self,
+        handle: &Handle<A>,
+        aggregate_id: &str,
+        command: A::Command,
+        extra: HashMap<String, String>,
+    ) -> Result<Executed, AggregateError<A::Error>>
+    where
+        A::Error: 'static,
+    {
+        self.nth(0)
+            .send_to_with_metadata(handle, aggregate_id, command, extra)
+            .await
+    }
+
     /// The `n`-th command of a step that sends several (see
     /// [`command_id_for`](Self::command_id_for)): `ctx.nth(1).send(&handle, command)`.
     pub fn nth(&self, n: u32) -> NthCommand<'_> {
@@ -291,6 +331,43 @@ impl NthCommand<'_> {
         self.send_to(handle, &id, command).await
     }
 
+    /// [`StepCtx::send_with_metadata`] with command id `n`.
+    pub async fn send_with_metadata<C: Command>(
+        self,
+        handle: &Handle<C::Aggregate>,
+        command: C,
+        extra: HashMap<String, String>,
+    ) -> Result<Executed, AggregateError<<C::Aggregate as Aggregate>::Error>>
+    where
+        <C::Aggregate as Aggregate>::Error: 'static,
+    {
+        let id = command.aggregate_id();
+        self.send_to_with_metadata(handle, &id, command, extra)
+            .await
+    }
+
+    /// [`StepCtx::send_to_with_metadata`] with command id `n`.
+    pub async fn send_to_with_metadata<A: Aggregate + 'static>(
+        self,
+        handle: &Handle<A>,
+        aggregate_id: &str,
+        command: A::Command,
+        extra: HashMap<String, String>,
+    ) -> Result<Executed, AggregateError<A::Error>>
+    where
+        A::Error: 'static,
+    {
+        let mut application = HashMap::new();
+        if let Some(correlation) = &self.ctx.correlation_id {
+            application.insert(self.ctx.correlation_key.clone(), correlation.clone());
+        }
+        application.extend(extra);
+        let flow = self.ctx.system_metadata_for(self.n);
+        handle
+            .send_stamped(aggregate_id, command, application, flow)
+            .await
+    }
+
     /// [`StepCtx::send_to`] with command id `n`.
     pub async fn send_to<A: Aggregate + 'static>(
         self,
@@ -302,7 +379,12 @@ impl NthCommand<'_> {
         A::Error: 'static,
     {
         handle
-            .send_stamped(aggregate_id, command, self.ctx.command_metadata_for(self.n))
+            .send_stamped(
+                aggregate_id,
+                command,
+                HashMap::new(),
+                self.ctx.command_metadata_for(self.n),
+            )
             .await
     }
 }

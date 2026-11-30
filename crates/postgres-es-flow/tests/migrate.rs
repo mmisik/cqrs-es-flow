@@ -373,6 +373,11 @@ const PINNED: &[(i64, &str, &str)] = &[
         "prune_locking",
         "36ccb89ff6643c26cff086b2f3839659b2cd5bfe14275660530654bcf571077b",
     ),
+    (
+        5,
+        "capture_status",
+        "c23ad707a5203523015264bd0c7eb98f3eaaeec63f99afaa109b263bd0ecb655",
+    ),
 ];
 
 const FROZEN: &str = "Released migrations are immutable: a database migrated by an earlier \

@@ -50,6 +50,11 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "prune_locking",
         sql: include_str!("../migrations/0004_prune_locking.sql"),
     },
+    Migration {
+        version: 5,
+        description: "capture_status",
+        sql: include_str!("../migrations/0005_capture_status.sql"),
+    },
 ];
 
 /// The transaction-level advisory lock key that serializes [`migrate`] across processes
@@ -81,12 +86,11 @@ async fn lock(conn: &mut PgConnection) -> Result<(), FlowError> {
 }
 
 /// sha256 of a script, computed by the server (no hashing dependency).
-async fn checksum(conn: &mut PgConnection, sql: &str) -> Result<Vec<u8>, FlowError> {
+pub(crate) async fn checksum(conn: &mut PgConnection, sql: &str) -> Result<Vec<u8>, sqlx::Error> {
     sqlx::query_scalar("SELECT sha256(convert_to($1, 'UTF8'))")
         .bind(sql)
         .fetch_one(&mut *conn)
         .await
-        .map_err(storage)
 }
 
 /// Checks the ledger row of `migration`, if there is one: `Ok(true)` if applied and unchanged,
@@ -101,7 +105,7 @@ async fn applied(conn: &mut PgConnection, migration: &Migration) -> Result<bool,
     let Some(stored) = stored else {
         return Ok(false);
     };
-    if stored != checksum(&mut *conn, migration.sql).await? {
+    if stored != checksum(&mut *conn, migration.sql).await.map_err(storage)? {
         return Err(FlowError::Invalid(format!(
             "flow migration {} (`{}`) was applied with different contents than this version of \
              postgres-es-flow ships (checksum mismatch in flow_schema_migrations); refusing to \
@@ -171,7 +175,7 @@ pub async fn migrate(pool: &PgPool) -> Result<(), FlowError> {
         // multi-statement script works). `sqlx::raw_sql` here makes the future non-`Send`
         // (a rustc higher-ranked-lifetime limitation), which would stop callers spawning `migrate`.
         (&mut *tx).execute(migration.sql).await.map_err(storage)?;
-        let sum = checksum(&mut tx, migration.sql).await?;
+        let sum = checksum(&mut tx, migration.sql).await.map_err(storage)?;
         sqlx::query(
             "INSERT INTO flow_schema_migrations (version, description, checksum)
              VALUES ($1, $2, $3)",

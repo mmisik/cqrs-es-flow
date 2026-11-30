@@ -331,7 +331,7 @@ where
         let metadata = deadline.command_metadata();
         match self
             .handle
-            .send_stamped(&deadline.key.owner_id, command, metadata)
+            .send_stamped(&deadline.key.owner_id, command, HashMap::new(), metadata)
             .await
         {
             // Applied or a duplicate: an earlier delivery of this generation and round already

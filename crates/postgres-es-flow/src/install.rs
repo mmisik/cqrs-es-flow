@@ -106,16 +106,7 @@ pub async fn install_capture(
     options: CaptureOptions,
 ) -> Result<u64, FlowError> {
     let (schema, table) = parse_table_name(events_table)?;
-    let mut args: Vec<&str> = Vec::new();
-    if options.notify {
-        args.push("notify");
-    }
-    if options.strict_order {
-        args.push("strict_order");
-    }
-    if options.dedupe_commands {
-        args.push("dedupe_commands");
-    }
+    let args = capture_args(options);
     let copied: Result<i64, sqlx::Error> = sqlx::query_scalar(
         "SELECT flow_install_capture(coalesce($1, current_schema()), $2, $3, $4)",
     )
@@ -127,7 +118,6 @@ pub async fn install_capture(
     .await;
     match copied {
         Ok(copied) => Ok(u64::try_from(copied).unwrap_or(0)),
-        // invalid_parameter_value (non-empty without backfill), undefined_table
         Err(sqlx::Error::Database(db))
             if matches!(db.code().as_deref(), Some("22023" | "42P01")) =>
         {
@@ -135,6 +125,20 @@ pub async fn install_capture(
         }
         Err(e) => Err(FlowError::storage(e)),
     }
+}
+
+pub(crate) fn capture_args(options: CaptureOptions) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if options.notify {
+        args.push("notify");
+    }
+    if options.strict_order {
+        args.push("strict_order");
+    }
+    if options.dedupe_commands {
+        args.push("dedupe_commands");
+    }
+    args
 }
 
 /// Splits and validates `[schema.]table`, folding to lower case as Postgres does for unquoted

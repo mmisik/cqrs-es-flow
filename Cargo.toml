@@ -11,20 +11,20 @@ members = [
 exclude = ["spike"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/OWNER/cqrs-es-flow"
+repository = "https://github.com/mmisik/cqrs-es-flow"
 keywords = ["cqrs", "event-sourcing", "saga", "workflow", "deadline"]
 categories = ["asynchronous", "database"]
 authors = ["Marek"]
 
 [workspace.dependencies]
-cqrs-es-flow = { path = "crates/cqrs-es-flow", version = "0.1.5", default-features = false }
-cqrs-es-flow-derive = { path = "crates/cqrs-es-flow-derive", version = "0.1.5" }
-cqrs-es-flow-macros = { path = "crates/cqrs-es-flow-macros", version = "0.1.5" }
-postgres-es-flow = { path = "crates/postgres-es-flow", version = "0.1.5" }
+cqrs-es-flow = { path = "crates/cqrs-es-flow", version = "0.1.6", default-features = false }
+cqrs-es-flow-derive = { path = "crates/cqrs-es-flow-derive", version = "0.1.6" }
+cqrs-es-flow-macros = { path = "crates/cqrs-es-flow-macros", version = "0.1.6" }
+postgres-es-flow = { path = "crates/postgres-es-flow", version = "0.1.6" }
 
 cqrs-es = "0.5"
 postgres-es = { version = "0.5", default-features = false, features = ["runtime-tokio-rustls"] }

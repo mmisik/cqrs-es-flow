@@ -215,3 +215,132 @@ async fn question_mark_maps_a_rejection_to_fatal() {
     ));
     assert!(step(&ctx, &handle).await.is_ok());
 }
+
+#[tokio::test]
+async fn per_send_metadata_merges_and_chains_hooks() {
+    use cqrs_es_flow::command::WRITE_ID_KEY;
+    let dispatch = RecordingDispatch::<Job>::new();
+    let handle = dispatch
+        .handle()
+        .with_metadata(Arc::new(|m| {
+            m.insert("service".into(), "base".into());
+            m.insert("order".into(), "first".into());
+        }))
+        .and_metadata(Arc::new(|m| {
+            assert_eq!(m.get("order").map(String::as_str), Some("first"));
+            m.insert("order".into(), "second".into());
+        }));
+    let id = Uuid::new_v4();
+    let sent = handle
+        .send_with_id_and_metadata(
+            run("j"),
+            id,
+            HashMap::from([
+                ("order".into(), "extra".into()),
+                ("actor".into(), "system".into()),
+            ]),
+        )
+        .await
+        .unwrap();
+    let recorded = dispatch.take();
+    assert_eq!(
+        recorded[0].metadata,
+        HashMap::from([
+            ("service".into(), "base".into()),
+            ("order".into(), "extra".into()),
+            ("actor".into(), "system".into()),
+            (COMMAND_ID_KEY.into(), id.to_string()),
+            (WRITE_ID_KEY.into(), sent.write_id.unwrap().to_string()),
+        ])
+    );
+    let sent = handle.send(run("j")).await.unwrap();
+    let recorded = dispatch.take();
+    assert_eq!(
+        recorded[0].metadata,
+        HashMap::from([
+            ("service".into(), "base".into()),
+            ("order".into(), "second".into()),
+            (WRITE_ID_KEY.into(), sent.write_id.unwrap().to_string()),
+        ])
+    );
+    let plain = dispatch.handle();
+    let sent = plain
+        .send_to_with_metadata(
+            "j",
+            run("j"),
+            HashMap::from([("actor".into(), "user".into())]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatch.take()[0].metadata,
+        HashMap::from([
+            ("actor".into(), "user".into()),
+            (WRITE_ID_KEY.into(), sent.write_id.unwrap().to_string()),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn extra_does_not_change_deduplication() {
+    let store = MemFlowStore::new();
+    let cqrs = Arc::new(CqrsFramework::new(store.event_store::<Job>(), vec![], ()));
+    let handle = Handle::new(cqrs);
+    let id = Uuid::new_v4();
+    for (value, expected) in [("a", Executed::Applied), ("b", Executed::Duplicate)] {
+        let result = handle
+            .send_to_with_id_and_metadata(
+                "j",
+                run("j"),
+                id,
+                HashMap::from([("actor".into(), value.into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.executed, expected);
+    }
+}
+
+#[tokio::test]
+async fn workflow_extra_overrides_correlation_and_preserves_command_ids() {
+    let dispatch = RecordingDispatch::<Job>::new();
+    let handle = hooked(dispatch.handle());
+    let ctx = ctx(Some("stored"));
+    let extra = HashMap::from([
+        ("correlation_id".into(), "override".into()),
+        ("actor".into(), "system".into()),
+        ("flow.step".into(), "bad".into()),
+    ]);
+    ctx.send_with_metadata(&handle, run("j"), extra.clone())
+        .await
+        .unwrap();
+    ctx.send_to_with_metadata(&handle, "j", run("j"), extra.clone())
+        .await
+        .unwrap();
+    ctx.nth(1)
+        .send_with_metadata(&handle, run("j"), extra.clone())
+        .await
+        .unwrap();
+    ctx.nth(1)
+        .send_to_with_metadata(&handle, "j", run("j"), extra)
+        .await
+        .unwrap();
+    for (index, recorded) in dispatch.take().iter().enumerate() {
+        let mut expected = ctx.command_metadata_for((index / 2) as u32);
+        expected.insert("correlation_id".into(), "override".into());
+        expected.insert("actor".into(), "system".into());
+        expected.insert("user_id".into(), "u-7".into());
+        assert_eq!(recorded.metadata, expected);
+    }
+    let keyed = ctx.with_correlation_key("trace_id");
+    keyed
+        .send_with_metadata(&handle, run("j"), HashMap::new())
+        .await
+        .unwrap();
+    let metadata = &dispatch.take()[0].metadata;
+    assert_eq!(metadata.get("trace_id").map(String::as_str), Some("stored"));
+    assert_eq!(
+        metadata.get("correlation_id").map(String::as_str),
+        Some("from-hook")
+    );
+}
