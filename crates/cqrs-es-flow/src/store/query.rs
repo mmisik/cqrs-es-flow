@@ -57,6 +57,22 @@ impl InstanceCursor {
     }
 }
 
+/// Truncates `t` to a whole microsecond — the canonical precision of the instance timestamps.
+///
+/// This is exactly what the Postgres backend's own binds carry: sqlx encodes a timestamp as
+/// whole microseconds since the epoch (`TimeDelta::num_microseconds`, which truncates), so a
+/// `timestamptz` column holds the truncated instant and a bound bound from Rust is compared
+/// truncated too. The mem store stores the same instants, and [`InstanceFilter::matches`]
+/// reads bounds at the same precision, so every backend stores, orders and answers filters
+/// identically, no matter how fine the input clock ticks (see `docs/notes/runtime.md`,
+/// "Instance queries").
+pub(crate) fn stored_instant(t: DateTime<Utc>) -> DateTime<Utc> {
+    let micros = (t - DateTime::UNIX_EPOCH)
+        .num_microseconds()
+        .unwrap_or_else(|| t.timestamp_micros());
+    DateTime::from_timestamp_micros(micros).unwrap_or(t)
+}
+
 /// Filters and paging for [`FlowStore::list_instances`](super::FlowStore::list_instances).
 ///
 /// Every field starts unset (`Default`); set the ones you need with the `with_*` setters. The
@@ -65,6 +81,11 @@ impl InstanceCursor {
 /// Time windows are half-open: `created_from` is inclusive (`created_at >= from`),
 /// `created_until` exclusive (`created_at < until`), so consecutive windows
 /// (`[a, b)`, `[b, c)`) never overlap or skip an instant; the same for the `updated_*` pair.
+///
+/// Timestamps are compared as **microsecond instants**: stored instants and filter bounds
+/// alike are truncated to whole microseconds — exactly what the Postgres backend's own binds
+/// carry (`stored_instant`) — so a filter means the same thing on every backend, down to the
+/// nanosecond of the bound.
 ///
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -160,23 +181,33 @@ impl InstanceFilter {
     /// Whether `meta` passes every filter: the one definition of the filter semantics, which
     /// the backends share (`MemFlowStore` calls it; `PgFlowStore` expresses the same
     /// predicates in SQL and its tests check the two against each other). A third-party
-    /// backend can use it the same way.
+    /// backend can use it the same way. The instants are compared at microsecond precision
+    /// (see the [struct docs](Self)).
     pub fn matches(&self, meta: &InstanceMeta) -> bool {
+        // The stored instants at the precision every backend keeps; a store that already keeps
+        // microseconds (both shipped ones) is truncated in place.
+        let created_at = stored_instant(meta.created_at);
+        let updated_at = stored_instant(meta.updated_at);
         let mut pass = true;
         pass &= self.workflow.as_deref().is_none_or(|w| meta.workflow == w);
         pass &= self.statuses.is_empty() || self.statuses.contains(&meta.status);
-        pass &= self.created_from.is_none_or(|from| meta.created_at >= from);
+        pass &= self
+            .created_from
+            .is_none_or(|from| created_at >= stored_instant(from));
         pass &= self
             .created_until
-            .is_none_or(|until| meta.created_at < until);
-        pass &= self.updated_from.is_none_or(|from| meta.updated_at >= from);
+            .is_none_or(|until| created_at < stored_instant(until));
+        pass &= self
+            .updated_from
+            .is_none_or(|from| updated_at >= stored_instant(from));
         pass &= self
             .updated_until
-            .is_none_or(|until| meta.updated_at < until);
+            .is_none_or(|until| updated_at < stored_instant(until));
         if let Some(cursor) = &self.after {
             // The keyset: strictly after the cursor in the listing's order, which is newest
-            // first, so strictly smaller as a `(created_at, id)` tuple.
-            pass &= (meta.created_at, meta.id) < (cursor.created_at, cursor.id);
+            // first, so strictly smaller as a `(created_at, id)` tuple. The cursor is a stored
+            // instant (the page's last row), truncated like the meta's.
+            pass &= (created_at, meta.id) < (stored_instant(cursor.created_at), cursor.id);
         }
         pass
     }
@@ -325,6 +356,143 @@ impl InstanceCounts {
             failed,
             cancelled,
             total,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InstanceFilter, stored_instant};
+    use crate::store::{InstanceMeta, WorkflowStatus};
+    use chrono::{TimeZone, Utc};
+    use uuid::Uuid;
+
+    /// `2026-01-01T00:00:00 + nanos ns`.
+    fn nano(secs: i64, nanos: u32) -> chrono::DateTime<Utc> {
+        Utc.timestamp_opt(secs, nanos).single().unwrap()
+    }
+
+    fn meta(created_at: chrono::DateTime<Utc>) -> InstanceMeta {
+        InstanceMeta::new(
+            Uuid::new_v4(),
+            "conformance",
+            "Start",
+            WorkflowStatus::Ready,
+            created_at,
+        )
+    }
+
+    /// The canonical precision is what the Postgres backend's binds carry: sqlx encodes a
+    /// timestamp as whole microseconds since the epoch, truncating sub-microsecond nanoseconds
+    /// before the server sees the value.
+    #[test]
+    fn stored_instants_truncate_to_the_wire_precision() {
+        let s = 1_767_225_600;
+        for (nanos, stored) in [
+            (400, 0),
+            (500, 0),
+            (900, 0),
+            (1_000, 1_000),
+            (1_900, 1_000),
+            (2_500, 2_000),
+        ] {
+            assert_eq!(
+                stored_instant(nano(s, nanos)),
+                nano(s, u32::try_from(stored).unwrap()),
+                "{nanos} ns must truncate to {stored} ns"
+            );
+        }
+        // Whole microseconds are kept as they are.
+        assert_eq!(stored_instant(nano(s, 7_000)), nano(s, 7_000));
+    }
+
+    /// The reviewer's failing case (2026-11-30, P3-N1), on the definition itself: a bound with
+    /// sub-microsecond precision means the same thing below one microsecond as the Postgres
+    /// listing (stored instant and bound both truncated to whole microseconds).
+    #[test]
+    fn matches_answers_the_postgres_listing_below_one_microsecond() {
+        let s = 1_767_225_600;
+        // Spawned at 900 ns, stored (on both backends) at +0 us.
+        let spawned = meta(nano(s, 900));
+        // Exclusive until-bounds: every bound inside the same stored microsecond excludes it
+        // (`0 us < 0 us` is false on Postgres too), the next microsecond includes it.
+        for until in [0, 400, 900, 950] {
+            assert!(
+                !InstanceFilter::default()
+                    .with_created_until(nano(s, until))
+                    .matches(&spawned),
+                "created_until = +{until} ns must exclude an instance stored at +0 us"
+            );
+        }
+        for until in [1_000, 1_100, 1_500, 2_000] {
+            assert!(
+                InstanceFilter::default()
+                    .with_created_until(nano(s, until))
+                    .matches(&spawned),
+                "created_until = +{until} ns must include an instance stored at +0 us"
+            );
+        }
+        // Inclusive from-bounds, the same microsecond boundary the other way round.
+        for from in [0, 400, 900, 950] {
+            assert!(
+                InstanceFilter::default()
+                    .with_created_from(nano(s, from))
+                    .matches(&spawned),
+                "created_from = +{from} ns must include an instance stored at +0 us"
+            );
+        }
+        for from in [1_000, 1_100, 2_000] {
+            assert!(
+                !InstanceFilter::default()
+                    .with_created_from(nano(s, from))
+                    .matches(&spawned),
+                "created_from = +{from} ns must exclude an instance stored at +0 us"
+            );
+        }
+
+        // An instance stored one microsecond up (spawned at 1_900 ns) sits exactly on the
+        // other side of every one of those bounds.
+        let higher = meta(nano(s, 1_900));
+        assert!(
+            !InstanceFilter::default()
+                .with_created_until(nano(s, 1_900))
+                .matches(&higher)
+        );
+        assert!(
+            InstanceFilter::default()
+                .with_created_until(nano(s, 2_000))
+                .matches(&higher)
+        );
+    }
+
+    /// A meta that carries untruncated instants (a store that kept the input as it came) is
+    /// interpreted at the same canonical precision, so it behaves exactly like the instance it
+    /// becomes on Postgres.
+    #[test]
+    fn matches_interprets_the_meta_at_the_canonical_precision() {
+        let s = 1_767_225_600;
+        // 900 ns truncates to 0 us: until = 450 ns excludes it (0 us < 0 us), the next
+        // microsecond includes it.
+        let untruncated = meta(nano(s, 900));
+        assert!(
+            !InstanceFilter::default()
+                .with_created_until(nano(s, 450))
+                .matches(&untruncated)
+        );
+        assert!(
+            InstanceFilter::default()
+                .with_created_until(nano(s, 1_000))
+                .matches(&untruncated)
+        );
+        // Truncated and untruncated metas of the same input are interchangeable.
+        let truncated = meta(stored_instant(nano(s, 900)));
+        for until in [0, 950, 1_000, 1_100] {
+            let filter = InstanceFilter::default().with_created_until(nano(s, until));
+            assert_eq!(
+                filter.matches(&untruncated),
+                filter.matches(&truncated),
+                "until = +{until} ns answers the same for the truncated input"
+            );
         }
     }
 }

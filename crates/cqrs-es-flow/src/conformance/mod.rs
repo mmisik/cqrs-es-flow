@@ -255,6 +255,7 @@ macro_rules! conformance_tests {
             queries {
                 list_pages_newest_first_by_keyset_and_is_stable,
                 list_filters_by_workflow_status_and_time,
+                list_filters_compare_microsecond_instants,
                 instance_view_reports_state_wake_kind_and_redacts_history,
                 instance_summary_counts_by_status_per_workflow,
             }

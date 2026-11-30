@@ -45,6 +45,11 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "retention_and_erasure",
         sql: include_str!("../migrations/0003_retention_and_erasure.sql"),
     },
+    Migration {
+        version: 4,
+        description: "prune_locking",
+        sql: include_str!("../migrations/0004_prune_locking.sql"),
+    },
 ];
 
 /// The transaction-level advisory lock key that serializes [`migrate`] across processes

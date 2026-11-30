@@ -37,8 +37,19 @@
 //!
 //! * **Finished instances are never claimed.** The due queue claims `ready`/`waiting` (due) and
 //!   `running` (expired lease) rows only — `completed`/`failed`/`cancelled` rows are terminal
-//!   and no claim, lease recovery or wait can touch them. The prune's own row locks are the
-//!   only ones taken on those rows.
+//!   and no claim, lease recovery or wait can touch them.
+//! * **The prune locks its batch, so it cannot fight the operator either.** A `failed`
+//!   instance is not terminal from the operator's point of view:
+//!   [`Operation::Retry`](cqrs_es_flow::store::Operation::Retry) moves it back to `ready`, and
+//!   `operate` takes `FOR UPDATE` on the instance row. The prune's batch
+//!   SELECT therefore takes `FOR NO KEY UPDATE` on every candidate row (migration 4,
+//!   `flow_prune_finished_instances_step`), held to the end of its transaction: a retry that
+//!   committed before the pick is seen (`ready` is not selected), a retry that commits while
+//!   the prune holds the lock re-runs the row through the WHERE clause (EvalPlanQual) and is
+//!   skipped, and a retry that arrives after the pick waits for the row lock and then answers
+//!   `NotFound` — the instance was finished the whole time and the operation id is never
+//!   consumed. The batch is picked in `updated_at` order, so concurrent prune batches lock in
+//!   the same order instead of deadlocking.
 //! * **A wait row cannot reference a pruned instance.** A `flow_waits` row exists only while
 //!   its instance is `waiting` (a wait) or `ready` with a timer (a hint); every path out of
 //!   those states spends the row (the wake, the claim that runs the step, operator
@@ -78,8 +89,8 @@ fn count(rows: i64) -> u64 {
 /// One batch of `flow_prune_commands_step` (migration 3) as executed
 /// (`$1` cutoff, `$2` batch size).
 const PRUNE_COMMANDS_STEP: &str = "SELECT flow_prune_commands_step($1, $2)";
-/// One batch of `flow_prune_finished_instances_step` (migration 3) as executed
-/// (`$1` cutoff, `$2` batch size).
+/// One batch of `flow_prune_finished_instances_step` (migration 4; originally migration 3) as
+/// executed (`$1` cutoff, `$2` batch size).
 const PRUNE_FINISHED_STEP: &str = "SELECT instance_rows, wait_rows, history_rows \
      FROM flow_prune_finished_instances_step($1, $2)";
 

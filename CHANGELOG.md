@@ -54,6 +54,11 @@ and share a version.
   left" assertion, exercises erasure-then-recreate through `is_capture_conflict`, mid-workflow
   erasure, prune qualification/batching/no-op/transaction semantics. Semantics recorded in the
   README ("Retention and erasure") and `docs/notes/runtime.md` ("Erasure and retention").
+* **Migration 4 (`0004_prune_locking.sql`)** — `flow_prune_finished_instances_step` redefined
+  (same name, signature and return) so its batch SELECT takes `FOR NO KEY UPDATE` on the
+  candidate rows (held through the deletes) and picks them `ORDER BY updated_at`; see the
+  Fixed entry below for the operator-retry race this closes. Applied by `migrate`, shipped in
+  `MIGRATIONS`, checksum pinned with 1–3.
 
 * **`cqrs_es_flow::is_capture_conflict`** (new `erasure` module, with
   `CAPTURE_CONFLICT_MARKER` = `flow_capture_conflict:` and `CAPTURE_CONFLICT_SQLSTATE` =
@@ -151,6 +156,50 @@ and share a version.
   overrides). With the default key nothing changes. See `docs/notes/runtime.md`, "Spans".
 
 ### Fixed
+
+* **Instance-query time filters mean the same thing on both backends below one microsecond**
+  (the 2026-11-30 review's P3-N1). chrono hands timestamps around at nanosecond precision,
+  but the Postgres backend binds them as whole microseconds — sqlx truncates sub-microsecond
+  nanoseconds before the server sees the value — so a `timestamptz` column stored a slightly
+  different instant than the mem store kept, and a caller-supplied bound was compared as the
+  raw nanos on mem but as truncated micros on Postgres: a spawn at `T = ..000000900` listed
+  for `created_until = T + 50 ns` on mem and did not on Postgres, inside a one-microsecond
+  window per bound (the same for the `updated_*` windows and the tie-break of the ordering).
+  **Microseconds are now the canonical precision of the instance timestamps**: the mem store
+  truncates every timestamp it stores — `created_at`, `updated_at`, `run_at`, the deadlines'
+  `due_at`, the log stamps — exactly the way the bind does, and `InstanceFilter::matches` (the
+  one definition of the filter semantics) reads stored instants and filter bounds at that
+  precision. Both backends now store, order and answer filters identically down to the
+  nanosecond of the input, and two instances stamped within the same microsecond tie into
+  `(created_at, id)` order on mem exactly as they always did on Postgres. Real bounds
+  (database-read timestamps, client input truncated to millis) never sat in the affected
+  window, but the documented "the filter semantics have one definition" claim now holds
+  everywhere. Conformance check `list_filters_compare_microsecond_instants` pins the semantics
+  on both stores; `postgres-es-flow/tests/timestamp_parity.rs` is the cross-store regression
+  test, unit tests on `InstanceFilter::matches` pin the truncation. The stance is recorded in
+  `docs/notes/runtime.md`, "Instance queries".
+
+* **The finished-instance prune no longer deletes an instance the operator made live again**
+  (the 2026-11-30 review's P2-N1). A `failed` instance is not terminal from the operator's
+  point of view — `Operation::Retry` (`operate`) moves it back to `ready` — and `operate` takes
+  `FOR UPDATE` on the instance row, but the prune picked its batch with a plain `SELECT` (no
+  lock) and deleted by id: a retry that committed between the prune's batch SELECT and its
+  `DELETE FROM flow_sagas` got its live instance deleted mid-flight, together with the retry's
+  own history row (un-spending the operation id), with no error anywhere. New migration 4
+  (`0004_prune_locking.sql`, applied by `migrate`, shipped in `MIGRATIONS`, checksum pinned)
+  redefines `flow_prune_finished_instances_step` (same name, signature and return): the batch
+  SELECT now takes `FOR NO KEY UPDATE` on the candidate rows and holds it through the deletes,
+  and picks them `ORDER BY updated_at` so concurrent prune batches lock in the same order
+  (oldest first) instead of deadlocking. The prune and the operator serialize: a retry that
+  committed before the pick is seen (`ready` is not selected), a retry committing while the
+  pick runs is re-checked under the lock (EvalPlanQual) and skipped, and a retry arriving
+  behind the pick waits for the row lock and answers `NotFound` with its operation id never
+  consumed. Regression tests: `postgres-es-flow/tests/prune_locking.rs` drives both surviving
+  orders deterministically (the retry's commit waits for the prune to be observed blocked in
+  `pg_stat_activity`); the dead order cannot happen under the lock. The Worker needed none of
+  this (it never touches finished rows); `docs/notes/runtime.md` and the crate README now say
+  the locking argument covers the operator path, which the old "finished instances are
+  terminal" sentence wrongly excluded.
 
 * **A lone surrogate escape no longer makes an aggregate unwritable.** The events table stores
   `payload`/`metadata` as `json`, which keeps text verbatim — including the NUL escape
