@@ -372,3 +372,67 @@ pub(crate) async fn operation_annotation(
         .map_err(storage)
         .map(Option::flatten)
 }
+
+/// Start a fresh child from a terminated parent's retained initial state.
+pub(crate) async fn restart_as_child(
+    conn: &mut sqlx::PgConnection,
+    action: OperatorAction,
+    now: DateTime<Utc>,
+) -> Result<Uuid, FlowError> {
+    if !matches!(action.operation, Operation::Restart) {
+        return Err(FlowError::Invalid("restart operation required".into()));
+    }
+    let child_id = Uuid::new_v4();
+    let row = sqlx::query(
+        "INSERT INTO flow_sagas (id, saga, step, state, initial_step, initial_state, status, run_at, correlation_id, parent_id, root_id, created_at, updated_at)
+         SELECT $2, saga, initial_step, initial_state, initial_step, initial_state, 'ready', $3,
+                correlation_id, id, COALESCE(root_id, id), $3, $3
+           FROM flow_sagas WHERE id = $1 AND status = 'cancelled'
+         RETURNING step",
+    ).bind(action.instance_id).bind(child_id).bind(now)
+        .fetch_optional(&mut *conn).await.map_err(storage)?
+        .ok_or_else(|| FlowError::Invalid("restart requires a terminated instance".into()))?;
+    let step: String = row.try_get("step").map_err(storage)?;
+    sqlx::query("UPDATE flow_sagas SET updated_at = $2 WHERE id = $1")
+        .bind(action.instance_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .map_err(storage)?;
+    history_op(
+        &mut *conn,
+        now,
+        action.instance_id,
+        "operator.restart",
+        Some(&step),
+        json!({"child_id": child_id, "actor": action.actor}),
+        Some(action.operation_id),
+    )
+    .await?;
+    history_op(
+        &mut *conn,
+        now,
+        child_id,
+        "workflow.restarted_from_parent",
+        Some(&step),
+        json!({"parent_id": action.instance_id}),
+        None,
+    )
+    .await?;
+    Ok(child_id)
+}
+
+pub(crate) async fn expedite_wait_in_transaction(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), FlowError> {
+    sqlx::query("UPDATE flow_sagas SET status = 'ready', run_at = $2, attempts = 0, claim_token = NULL, claimed_until = NULL, updated_at = $2 WHERE id = $1 AND status = 'waiting'")
+        .bind(id).bind(now).execute(&mut *conn).await.map_err(storage)?;
+    sqlx::query("DELETE FROM flow_waits WHERE instance_id = $1 AND kind = 'wait'")
+        .bind(id)
+        .execute(conn)
+        .await
+        .map_err(storage)?;
+    Ok(())
+}

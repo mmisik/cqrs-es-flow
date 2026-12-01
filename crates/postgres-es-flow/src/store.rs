@@ -76,6 +76,27 @@ pub struct PgFlowStore {
 }
 
 impl PgFlowStore {
+    /// Expedite a waiting instance after a retry in the same locked transaction.
+    pub async fn expedite_wait_in_transaction(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        id: uuid::Uuid,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), cqrs_es_flow::FlowError> {
+        crate::control::expedite_wait_in_transaction(conn, id, now).await
+    }
+
+    /// Restart a terminated workflow as a fresh child without committing the transaction.
+    /// Callers must lock the parent and check operation replay before invoking this method.
+    pub async fn restart_as_child_in_transaction(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        action: cqrs_es_flow::store::OperatorAction,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<uuid::Uuid, cqrs_es_flow::FlowError> {
+        crate::control::restart_as_child(conn, action, now).await
+    }
+
     /// Resume a parked subscription without committing the caller's transaction.
     pub async fn resume_subscription_in_transaction(
         &self,
