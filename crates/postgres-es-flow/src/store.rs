@@ -76,6 +76,81 @@ pub struct PgFlowStore {
 }
 
 impl PgFlowStore {
+    /// Resume a parked subscription without committing the caller's transaction.
+    pub async fn resume_subscription_in_transaction(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        name: &str,
+    ) -> Result<bool, cqrs_es_flow::FlowError> {
+        crate::subscription::resume_in_transaction(conn, name).await
+    }
+
+    /// Attach owner-controlled operation evidence inside the action transaction.
+    pub async fn annotate_operation_in_transaction(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        operation_id: uuid::Uuid,
+        annotation: serde_json::Value,
+    ) -> Result<i64, cqrs_es_flow::FlowError> {
+        crate::control::annotate_operation(conn, operation_id, annotation).await
+    }
+
+    /// Retrieve previously committed owner-controlled operation evidence.
+    pub async fn operation_annotation_in_transaction(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        operation_id: uuid::Uuid,
+    ) -> Result<Option<serde_json::Value>, cqrs_es_flow::FlowError> {
+        crate::control::operation_annotation(conn, operation_id).await
+    }
+
+    /// Scan diagnostics using the caller's transaction and snapshot.
+    pub async fn diagnostic_scan_in_transaction(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        filter: &crate::DiagnosticScan,
+    ) -> Result<(Vec<cqrs_es_flow::store::InstanceMeta>, i64), cqrs_es_flow::FlowError> {
+        crate::query::diagnostic_scan(conn, filter).await
+    }
+
+    /// Read a stable newest-first history page, keyed by its database sequence.
+    pub async fn history_page(
+        &self,
+        subject: uuid::Uuid,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, cqrs_es_flow::store::HistoryEntry)>, cqrs_es_flow::FlowError> {
+        crate::control::history_page(self, subject, after_id, limit).await
+    }
+
+    /// Lock an instance in the caller's transaction for an owner-controlled operation.
+    pub async fn lock_instance_in_transaction(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        id: uuid::Uuid,
+    ) -> Result<Option<cqrs_es_flow::store::WorkflowRecord>, cqrs_es_flow::FlowError> {
+        crate::control::lock_instance(conn, id).await
+    }
+
+    /// Check replay after locking the target, before validating a stale revision.
+    pub async fn operation_applied_in_transaction(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        action: &cqrs_es_flow::store::OperatorAction,
+    ) -> Result<bool, cqrs_es_flow::FlowError> {
+        crate::control::applied(conn, action).await
+    }
+
+    /// Execute an operation without committing; the caller owns commit and rollback.
+    pub async fn operate_in_transaction(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        action: cqrs_es_flow::store::OperatorAction,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<cqrs_es_flow::store::OperationOutcome, cqrs_es_flow::FlowError> {
+        crate::control::operate_in_transaction(self, conn, action, now).await
+    }
+
     /// A store over `pool`. Run [`crate::migrate`] and [`crate::install_capture`] first.
     pub fn new(pool: PgPool) -> Self {
         Self::with_options(pool, PgFlowStoreOptions::default())

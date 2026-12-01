@@ -836,3 +836,12 @@ pub(crate) async fn resume(store: &PgFlowStore, name: &str) -> Result<(), FlowEr
     }
     Ok(())
 }
+
+pub(crate) async fn resume_in_transaction(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+) -> Result<bool, FlowError> {
+    let result = sqlx::query("UPDATE flow_checkpoints SET parked = false, parked_at = NULL, attempts = 0, retry_at = NULL WHERE name = $1 AND parked")
+        .bind(name).execute(conn).await.map_err(FlowError::storage)?;
+    Ok(result.rows_affected() == 1)
+}

@@ -33,6 +33,21 @@ pub(crate) async fn instance(
         .transpose()
 }
 
+pub(crate) async fn lock_instance(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<Option<WorkflowRecord>, FlowError> {
+    let row = sqlx::query(&format!(
+        "SELECT {SAGA_COLUMNS} FROM flow_sagas WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+    .map_err(storage)?;
+    row.map(|r| workflow_from_row(&r).map(|(record, _)| record))
+        .transpose()
+}
+
 pub(crate) async fn deadline(
     store: &PgFlowStore,
     id: Uuid,
@@ -49,7 +64,7 @@ pub(crate) async fn deadline(
 
 /// Checks an operation id against the ledger: `Ok(false)` if unused, `Ok(true)` if it was applied
 /// for this same instance and action, `Invalid` if it was spent on another instance or action.
-async fn applied(
+pub(crate) async fn applied(
     conn: &mut sqlx::PgConnection,
     action: &OperatorAction,
 ) -> Result<bool, FlowError> {
@@ -86,7 +101,19 @@ pub(crate) async fn operate(
     now: DateTime<Utc>,
 ) -> Result<OperationOutcome, FlowError> {
     let mut tx = store.pool.begin().await.map_err(storage)?;
-    if applied(&mut tx, &action).await? {
+    let outcome = operate_in_transaction(store, &mut *tx, action, now).await?;
+    tx.commit().await.map_err(storage)?;
+    Ok(outcome)
+}
+
+/// Apply an action using the caller's transaction, allowing owner writes to commit atomically.
+pub(crate) async fn operate_in_transaction(
+    store: &PgFlowStore,
+    tx: &mut sqlx::PgConnection,
+    action: OperatorAction,
+    now: DateTime<Utc>,
+) -> Result<OperationOutcome, FlowError> {
+    if applied(&mut *tx, &action).await? {
         return Ok(OperationOutcome::AlreadyApplied);
     }
     let id = action.instance_id;
@@ -100,7 +127,7 @@ pub(crate) async fn operate(
     .map_err(storage)?
     .ok_or_else(|| FlowError::NotFound(id.to_string()))?;
     // A concurrent identical operation may have committed while we waited for the row lock.
-    if applied(&mut tx, &action).await? {
+    if applied(&mut *tx, &action).await? {
         return Ok(OperationOutcome::AlreadyApplied);
     }
     let status: String = row.try_get("status").map_err(storage)?;
@@ -142,7 +169,7 @@ pub(crate) async fn operate(
         }
         Operation::Advance { step, state, .. } => {
             reset(
-                &mut tx,
+                &mut *tx,
                 id,
                 &step,
                 &state,
@@ -183,7 +210,7 @@ pub(crate) async fn operate(
             let initial_step: String = row.try_get("initial_step").map_err(storage)?;
             let initial_state: Value = row.try_get("initial_state").map_err(storage)?;
             reset(
-                &mut tx,
+                &mut *tx,
                 id,
                 &initial_step,
                 &initial_state,
@@ -214,7 +241,7 @@ pub(crate) async fn operate(
     }
     let step = new_step.unwrap_or(from_step);
     history_op(
-        &mut tx,
+        &mut *tx,
         t,
         id,
         kind,
@@ -223,7 +250,6 @@ pub(crate) async fn operate(
         Some(action.operation_id),
     )
     .await?;
-    tx.commit().await.map_err(storage)?;
     Ok(OperationOutcome::Applied)
 }
 
@@ -289,4 +315,60 @@ pub(crate) async fn history(
             .with_operation_id(r.try_get("operation_id").map_err(storage)?))
         })
         .collect()
+}
+
+pub(crate) async fn history_page(
+    store: &PgFlowStore,
+    subject: Uuid,
+    after_id: Option<i64>,
+    limit: usize,
+) -> Result<Vec<(i64, HistoryEntry)>, FlowError> {
+    let rows = sqlx::query(
+        "SELECT id, at, subject_id, kind, step, detail, operation_id FROM flow_history
+         WHERE subject_id = $1 AND ($2::bigint IS NULL OR id < $2)
+         ORDER BY id DESC LIMIT $3",
+    )
+    .bind(subject)
+    .bind(after_id)
+    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+    .fetch_all(&store.pool)
+    .await
+    .map_err(storage)?;
+    rows.iter()
+        .map(|r| {
+            Ok((
+                r.try_get("id").map_err(storage)?,
+                HistoryEntry::new(
+                    r.try_get("at").map_err(storage)?,
+                    r.try_get("subject_id").map_err(storage)?,
+                    r.try_get::<String, _>("kind").map_err(storage)?,
+                )
+                .with_step(r.try_get("step").map_err(storage)?)
+                .with_detail(r.try_get("detail").map_err(storage)?)
+                .with_operation_id(r.try_get("operation_id").map_err(storage)?),
+            ))
+        })
+        .collect()
+}
+
+pub(crate) async fn annotate_operation(
+    conn: &mut sqlx::PgConnection,
+    operation_id: Uuid,
+    annotation: Value,
+) -> Result<i64, FlowError> {
+    sqlx::query_scalar("UPDATE flow_history SET detail = detail || jsonb_build_object('owner', $2::jsonb) WHERE operation_id = $1 RETURNING id")
+        .bind(operation_id).bind(annotation).fetch_optional(conn).await.map_err(storage)?
+        .ok_or_else(|| FlowError::NotFound(operation_id.to_string()))
+}
+
+pub(crate) async fn operation_annotation(
+    conn: &mut sqlx::PgConnection,
+    operation_id: Uuid,
+) -> Result<Option<Value>, FlowError> {
+    sqlx::query_scalar("SELECT detail->'owner' FROM flow_history WHERE operation_id = $1")
+        .bind(operation_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(storage)
+        .map(Option::flatten)
 }

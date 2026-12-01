@@ -55,6 +55,11 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "capture_status",
         sql: include_str!("../migrations/0005_capture_status.sql"),
     },
+    Migration {
+        version: 6,
+        description: "diagnostic_order",
+        sql: include_str!("../migrations/0006_diagnostic_order.sql"),
+    },
 ];
 
 /// The transaction-level advisory lock key that serializes [`migrate`] across processes

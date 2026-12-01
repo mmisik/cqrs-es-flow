@@ -231,3 +231,124 @@ pub(crate) async fn instance_summary(
     counts.sort_by(|a, b| a.workflow.cmp(&b.workflow));
     Ok(counts)
 }
+
+/// A bounded diagnostic scan executed on the caller's transaction snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct DiagnosticScan {
+    /// Optional workflow name.
+    pub workflow: Option<String>,
+    /// Optional native status names.
+    pub statuses: Vec<String>,
+    /// Optional correlation ID.
+    pub correlation_id: Option<String>,
+    /// Inclusive creation lower bound.
+    pub created_from: Option<chrono::DateTime<chrono::Utc>>,
+    /// Inclusive creation upper bound.
+    pub created_to: Option<chrono::DateTime<chrono::Utc>>,
+    /// Inclusive update lower bound.
+    pub updated_from: Option<chrono::DateTime<chrono::Utc>>,
+    /// Inclusive update upper bound.
+    pub updated_to: Option<chrono::DateTime<chrono::Utc>>,
+    /// Restrict ready instances to those with (or without) retry evidence.
+    pub ready_retry: Option<bool>,
+    /// Match an exact last-error value.
+    pub error_exact: Option<String>,
+    /// Also match the bounded located-panic format when matching "panic".
+    pub include_located_panic: bool,
+    /// Sort by creation instead of update time.
+    pub sort_created: bool,
+    /// Sort primary key ascending instead of descending.
+    pub ascending: bool,
+    /// Use descending ID as the only tie-breaker (legacy live queue order).
+    pub id_descending_tie: bool,
+    /// Compute the exact total beyond the returned bound (live pages).
+    pub count_total: bool,
+    /// Maximum number of returned rows.
+    pub limit: usize,
+}
+
+pub(crate) async fn diagnostic_scan(
+    conn: &mut sqlx::PgConnection,
+    filter: &DiagnosticScan,
+) -> Result<(Vec<InstanceMeta>, i64), FlowError> {
+    let projection = if filter.count_total {
+        ", count(*) OVER () AS diagnostic_total"
+    } else {
+        ""
+    };
+    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+        "SELECT {SAGA_META_COLUMNS}{projection} FROM flow_sagas"
+    ));
+    let mut first = true;
+    if let Some(value) = &filter.workflow {
+        clause(&mut qb, &mut first, "saga =");
+        qb.push_bind(value.clone());
+    }
+    if !filter.statuses.is_empty() {
+        clause(&mut qb, &mut first, "status = ANY(");
+        qb.push_bind(filter.statuses.clone());
+        qb.push(")");
+    }
+    if let Some(value) = &filter.correlation_id {
+        clause(&mut qb, &mut first, "correlation_id =");
+        qb.push_bind(value.clone());
+    }
+    if let Some(value) = filter.created_from {
+        clause(&mut qb, &mut first, "created_at >=");
+        qb.push_bind(value);
+    }
+    if let Some(value) = filter.created_to {
+        clause(&mut qb, &mut first, "created_at <=");
+        qb.push_bind(value);
+    }
+    if let Some(value) = filter.updated_from {
+        clause(&mut qb, &mut first, "updated_at >=");
+        qb.push_bind(value);
+    }
+    if let Some(value) = filter.updated_to {
+        clause(&mut qb, &mut first, "updated_at <=");
+        qb.push_bind(value);
+    }
+    if let Some(retry) = filter.ready_retry {
+        clause(
+            &mut qb,
+            &mut first,
+            if retry {
+                "(status <> 'ready' OR (attempts > 0 AND last_error IS NOT NULL))"
+            } else {
+                "(status <> 'ready' OR NOT (attempts > 0 AND last_error IS NOT NULL))"
+            },
+        );
+    }
+    if let Some(error) = &filter.error_exact {
+        clause(&mut qb, &mut first, "(last_error = ");
+        qb.push_bind(error.clone());
+        if filter.include_located_panic {
+            qb.push(" OR last_error ~ '^panic in [A-Za-z0-9_/?]+$'");
+        }
+        qb.push(")");
+    }
+    qb.push(if filter.sort_created {
+        " ORDER BY created_at"
+    } else {
+        " ORDER BY updated_at"
+    });
+    qb.push(if filter.ascending { " ASC" } else { " DESC" });
+    qb.push(if filter.id_descending_tie {
+        ", id DESC LIMIT "
+    } else {
+        ", saga COLLATE \"C\" ASC, id ASC LIMIT "
+    });
+    qb.push_bind(i64::try_from(filter.limit).unwrap_or(i64::MAX));
+    let rows = qb.build().fetch_all(conn).await.map_err(storage)?;
+    let total = if filter.count_total {
+        match rows.first() {
+            Some(row) => row.try_get("diagnostic_total").map_err(storage)?,
+            None => 0,
+        }
+    } else {
+        rows.len() as i64
+    };
+    let instances = rows.iter().map(meta_from_row).collect::<Result<_, _>>()?;
+    Ok((instances, total))
+}

@@ -71,6 +71,15 @@ pub use forget::{
 };
 pub use install::{CaptureOptions, install_capture};
 pub use prune::{PruneOptions, PruneReport, prune, prune_in_transaction};
+pub use query::DiagnosticScan;
+
+/// Scan diagnostics under a caller-owned transaction snapshot.
+pub async fn diagnostic_scan_in_transaction(
+    conn: &mut sqlx::PgConnection,
+    filter: &DiagnosticScan,
+) -> Result<(Vec<cqrs_es_flow::store::InstanceMeta>, i64), cqrs_es_flow::FlowError> {
+    query::diagnostic_scan(conn, filter).await
+}
 pub use restore::{RebaseReport, rebase_after_logical_restore, restored_from_another_cluster};
 pub use schema::{MIGRATE_LOCK_KEY, MIGRATIONS, Migration, migrate};
 pub use store::{PgFlowStore, PgFlowStoreOptions};
