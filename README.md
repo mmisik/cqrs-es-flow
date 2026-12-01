@@ -1,91 +1,99 @@
 # cqrs-es-flow
 
-Durable event handlers, workflows with timers, and deadlines for
-[cqrs-es](https://crates.io/crates/cqrs-es) 0.5, built only on its public API (no fork), with a
-Postgres backend that sits next to stock [postgres-es](https://crates.io/crates/postgres-es) 0.5.
+Durable event handlers, workflows with timers, and deadlines for Rust applications using
+[cqrs-es](https://crates.io/crates/cqrs-es) 0.5. Use it to keep read models up to date, coordinate
+commands across aggregates, and run scheduled actions that survive a restart. The Postgres
+backend integrates with the standard [postgres-es](https://crates.io/crates/postgres-es) 0.5 event
+store through a database trigger.
 
-## Why
+## What it does
 
-cqrs-es commits events in the event store's transaction and *then* dispatches them to queries
-in-process, best effort. Nothing durable links the two: a crash, a deploy or an error between the
-commit and the dispatch drops the reaction, and nothing notices. Read models drift, "payment
-captured" never confirms the order, and a timer set in memory is gone after a restart.
+In cqrs-es, in-process query dispatch happens after the event is committed. If the process stops
+between those operations, the event is stored but its read model can miss the update. With
+cqrs-es-flow, Postgres copies each new event into `flow_log` in the same transaction that
+commits the original event. A worker uses persisted checkpoints to resume processing after a
+restart.
 
-cqrs-es-flow closes that gap below cqrs-es. The backend copies every committed event into a global
-log **in the writer's transaction** (on Postgres, a trigger on the postgres-es `events` table), and
-everything else reads that log through a durable, transactional checkpoint:
+## Showcase: checkout with a payment window
 
-* **Event handlers**: a callback that runs in the same transaction as its checkpoint, so its
-  database writes (a projection row, a scheduled deadline, a started workflow) happen exactly once.
-* **Workflows**: durable state machines. A step can poll for what others do (an event makes it
-  look sooner), sleep, send commands and compensate. They survive restarts and run on any worker.
-* **Deadlines**: "call this owner at time T", rescheduled and cancelled in the same transaction
-  as the event that caused them, with generations so a stale delivery is a no-op.
+A customer places an order, stock is reserved, and a payment arrives separately. The checkout
+has to handle a payment that arrives early, release stock if the customer never pays, and show
+the current status to the caller.
 
-The aggregates and the command side stay exactly as they are.
+1. **Start on `OrderEvent::Placed`.** The worker starts a checkout workflow. Its first step sends
+   `Reserve` to the order, then persists the payment window with the next step.
+2. **Look up the payment and decide.** `AwaitPayment` reads the payment aggregate each time it
+   runs, so it can find a payment that arrived before the workflow started. While the payment is
+   open, `Next::poll` schedules another check. A captured or declined payment wakes that check
+   early. A captured payment confirms the order. A decline or timeout releases the reservation
+   and cancels it. See the [workflow and starter](examples/checkout/src/workflow.rs).
+3. **Update and read the order summary.** An event handler writes to `order_summary` in the
+   same transaction that advances its checkpoint. After placing an order, the caller passes
+   the command receipt to `ask_after` to wait for that projection before reading it. See the
+   [projection](examples/checkout/src/projection.rs) and [caller](examples/checkout/src/main.rs).
+4. **Expire an order that stays open.** A separate deadline is scheduled when the order is placed
+   and cancelled on confirmation or cancellation. If the workflow stalls and the order is still
+   open after 24 hours, the deadline sends `Expire`. See the
+   [deadline scheduler and owner](examples/checkout/src/deadline.rs).
 
-## Quick start
+The workflow declares its allowed transitions in Rust. The macro checks them at compile time,
+and the worker persists the active step and its state so it can resume after a restart.
 
-On a Postgres that already holds your postgres-es `events` table, this runs a handler that
-writes one audit row per event, in the checkpoint transaction. (Create the `audit` table in your
-own migrations.)
-
-```rust,no_run
-use cqrs_es_flow::prelude::*;
-use postgres_es_flow::{CaptureOptions, PgFlowStore, PgTx, install_capture, migrate};
-use sqlx::PgPool;
-use tokio_util::sync::CancellationToken;
-
-struct Audit;
-
-impl EventHandler for Audit {
-    // Stable: it names the subscription's checkpoint. Renaming it replays the log.
-    const NAME: &'static str = "audit";
-
-    fn filter(&self) -> Filter {
-        Filter::all()
-    }
-
-    async fn handle(&self, tx: &mut FlowTx<'_>, event: &LogEvent) -> Result<(), EventHandlerError> {
-        // The checkpoint transaction. This write commits with the checkpoint, or not at all.
-        let pg = tx.backend::<PgTx>().expect("running on Postgres");
-        sqlx::query("INSERT INTO audit (aggregate_type, aggregate_id, sequence) VALUES ($1, $2, $3)")
-            .bind(&event.aggregate_type)
-            .bind(&event.aggregate_id)
-            .bind(i64::try_from(event.sequence).unwrap_or(i64::MAX))
-            .execute(pg.sqlx())
-            .await
-            .map_err(EventHandlerError::other)?;
-        Ok(())
-    }
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
-
-    migrate(&pool).await?; // flow_log, checkpoints, workflow and deadline tables
-    install_capture(&pool, "events", CaptureOptions::default()).await?; // the trigger
-
-    let worker = Worker::builder(PgFlowStore::new(pool)).event_handler(Audit).build()?;
-    worker.run(CancellationToken::new()).await?; // until the token is cancelled
-    Ok(())
+```rust,ignore
+#[workflow(name = "checkout", workflow = CheckoutWorkflow)]
+#[derive(Debug)]
+pub enum Checkout {
+    #[start]
+    Reserve(Reserve) = AwaitPayment,
+    #[sleeps]
+    AwaitPayment(AwaitPayment) = AwaitPayment | Confirm | ReleaseReservation,
+    Confirm(Confirm),
+    #[compensating]
+    ReleaseReservation { order_id: String, reason: String },
 }
 ```
 
-Workflows, deadlines and testing without a database are in the
-[**checkout example**](examples/checkout): a Postgres checkout that reserves stock, waits for a
-payment with a timeout, confirms or compensates, keeps a read model in the checkpoint
-transaction and expires stale orders with a deadline.
+### Run it
+
+With Rust 1.88 or later, run the demo from the repository root. The in-memory version advances a
+test clock and prints the events for the paid and unpaid orders.
 
 ```sh
-docker compose up -d
+cargo run -p checkout -- --mem
+```
+
+```text
+order-a: Placed -> StockReserved -> Confirmed
+order-b: Placed -> StockReserved -> Cancelled
+```
+
+Run against PostgreSQL to see `ask_after` read each order summary after placement and the worker
+project both final statuses. The demo uses the local Compose database by default and accepts a
+`DATABASE_URL` override.
+
+```sh
+docker compose up -d --wait
 cargo run -p checkout
 ```
 
+The example also tests early payments, payment events that wake a sleeping workflow, and the
+expiry deadline with a manual clock. See the [checkout guide](examples/checkout/README.md) and
+[in-memory tests](examples/checkout/tests/mem.rs).
+
+## Add it to a Postgres application
+
+Use `cqrs-es-flow` for the worker and handlers and `postgres-es-flow` for the database backend.
+Run `migrate` to create the Flow tables, then call `install_capture` on the table your
+`postgres-es` event store writes to. The default options backfill existing events when you first
+install capture. Build a worker with `PgFlowStore` and register your handlers, workflows, and
+deadline owners as needed. Each handler's name identifies its checkpoint, so a new name starts
+processing from the beginning of the captured log. See the
+[Postgres setup guide](crates/postgres-es-flow/README.md#install) and
+[checkout worker setup](examples/checkout/src/pg.rs).
+
 ## Crates
 
-| Crate | |
+| Crate | Role |
 |---|---|
 | [`cqrs-es-flow`](crates/cqrs-es-flow) | Core traits, `Worker`, in-memory store (`MemFlowStore`), `WorkflowTest` harness |
 | [`cqrs-es-flow-macros`](crates/cqrs-es-flow-macros) | `#[workflow]`, `#[event_handler]`, `#[derive(Deadline)]`, `#[derive(Command)]` (use them through `cqrs-es-flow`) |
@@ -93,16 +101,17 @@ cargo run -p checkout
 | [`postgres-es-flow`](crates/postgres-es-flow) | Postgres backend: capture trigger, gap-safe log reader, `PgFlowStore`, `PgTx` |
 | [`examples/checkout`](examples/checkout) | The end-to-end example (not published) |
 
-See the [architecture guide](docs/architecture.md) and the [runtime notes](docs/notes/runtime.md)
-for the design and backend behavior.
+For implementation details, see the [architecture guide](docs/architecture.md) and
+[runtime notes](docs/notes/runtime.md). The core crate also covers
+[read-your-writes queries](crates/cqrs-es-flow/README.md#reading-your-writes).
 
 ## Feature flags
 
-`cqrs-es-flow`:
+The core `cqrs-es-flow` crate has these features.
 
-| Feature | Default | |
+| Feature | Default | Enables |
 |---|---|---|
-| `macros` | yes | Re-export the three macros |
+| `macros` | yes | Re-exports for `workflow`, `event_handler`, and the `Deadline`, `Command`, and `DomainEvent` derives |
 | `mem` | yes | `MemFlowStore` / `MemEventStore`, an in-memory backend for tests |
 | `testing` | yes | `testing::WorkflowTest` (implies `mem`) |
 | `conformance` | no | The backend conformance suite (`conformance_tests!`), for store authors |
@@ -112,23 +121,20 @@ CI runs 13 through 17.
 
 ## Guarantees
 
-* **Ordering.** Every committed event is delivered to every subscription at least once, in log
-  order, which is commit-assignment order: events of one aggregate arrive in sequence order. A
-  reader never skips a transaction that commits late (it only reads rows older than the oldest
-  running transaction). If an ordering violation is ever detected the subscription parks instead
-  of delivering out of order.
+* **Ordering.** Subscriptions process matching events from the captured log at least once, in log
+  order. Postgres orders the log by transaction ID and position. Readers wait for older
+  transactions to finish so a late commit cannot be skipped. The per-aggregate ordering guard
+  parks a subscription if it detects a sequence violation.
 * **Event handlers are exactly-once for their transactional writes.** The handler runs in the
   transaction that advances its checkpoint; either both commit or neither does. A handler that
   fails is retried with backoff and then parks its subscription. It never skips the event.
-* **Workflow steps and deadline deliveries are at-least-once**, with an idempotency contract:
-  every command a step or deadline sends carries a deterministic `flow.command_id`, and the
-  receiving event store refuses a second commit of the same id, atomically with the effect.
-  Postgres: the capture trigger's command ledger (`flow_commands`, on by default). So a command
-  to an aggregate takes effect once even if the step runs twice. **External side effects**
-  (emails, HTTP, payments) are not covered: use `StepCtx::command_id()` as their idempotency key.
-  A strict aggregate that rejects a replay says so with `AlreadyDone` in its error, and such a
-  rejection satisfies the send like a duplicate; a rejection without the marker stays a domain
-  error. Read [the contract](crates/cqrs-es-flow/README.md#idempotency-contract) before relying on it.
+* **Workflow steps and deadline deliveries are at-least-once.** Flow's command helpers stamp a
+  stable `flow.command_id` across retries. The Postgres command ledger, enabled by default,
+  records the ID atomically with the command's events and rejects a second commit for the same
+  aggregate while the entry is retained. Aggregates can report an effect that already happened
+  using `AlreadyDone`. Use `StepCtx::command_id()` or `Elapsed::command_id()` as an idempotency key
+  when calling an external service. See the
+  [idempotency contract](crates/cqrs-es-flow/README.md#idempotency-contract).
 
 ## Operating constraints
 
@@ -136,7 +142,7 @@ CI runs 13 through 17.
   `postgres_snapshot_cqrs` / `new_snapshot_store` misbehaves when commands run concurrently (two
   first snapshots both succeed and the aggregate loads diverging state; an update can commit its
   events and still report a conflict). That is independent of this crate, and the event log stays
-  correct; use `postgres_cqrs` or `postgres_aggregate_cqrs`. Details in the [postgres-es-flow README](crates/postgres-es-flow#do-not-use-postgres-es-05s-snapshot-store-under-concurrent-writers).
+  correct; use `postgres_cqrs` or `postgres_aggregate_cqrs`. Details in the [postgres-es-flow README](crates/postgres-es-flow/README.md#do-not-use-postgres-es-05s-snapshot-store-under-concurrent-writers).
 * **NOTIFY is opt-in.** The default is polling with a lock-free peek (50 ms). In the design-phase
   spike (not the shipped code), a 2,800 tx/s polling run measured p50 12-23 ms and p99 70-84 ms
   delivery latency; under write contention (5.6k transactions, many primary-key retries) the same
@@ -159,15 +165,14 @@ CI runs 13 through 17.
 * Size the pool for `subscriptions + writers + 1`: each running subscription holds one connection
   while it processes a batch.
 
-* **`flow_log` is a second, permanent copy of every event's payload and metadata**, personal data
-  included, and `flow_sagas` / `flow_history` keep workflow data. There are no pruning helpers in
-  0.1 apart from `postgres_es_flow::forget_aggregate` (erases an aggregate's `flow_log` copy; also
-  needed before re-using an aggregate id whose events were deleted). See
-  [Retention and erasure](crates/postgres-es-flow#retention-and-erasure). A restore that runs with
-  `session_replication_role = replica` skips the capture trigger; see
-  [Restores and replication](crates/postgres-es-flow#restores-and-replication-session_replication_role--replica).
+* **Retention and backups.** `flow_log` keeps a second copy of event payloads and metadata,
+  including any personal data. The Postgres backend provides per-aggregate event erasure and
+  pruning for aged command IDs and finished workflow instances. Plan for capture and log
+  ordering when restoring a database. See
+  [Retention and erasure](crates/postgres-es-flow/README.md#retention-and-erasure) and
+  [Backups and restores](crates/postgres-es-flow/README.md#backups-and-restores).
 
-More in [postgres-es-flow's operations section](crates/postgres-es-flow#operations).
+More in [postgres-es-flow's operations section](crates/postgres-es-flow/README.md#operations).
 
 ## Naming and storage
 
