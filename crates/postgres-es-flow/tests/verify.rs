@@ -82,8 +82,8 @@ drift_test!(
 );
 drift_test!(
     migration_missing,
-    "DELETE FROM flow_schema_migrations WHERE version = 2",
-    SchemaDrift::MigrationMissing { version: 2 }
+    "DELETE FROM flow_schema_migrations WHERE version = 1",
+    SchemaDrift::MigrationMissing { version: 1 }
 );
 drift_test!(
     migration_unknown,
@@ -92,8 +92,8 @@ drift_test!(
 );
 drift_test!(
     checksum_mismatch,
-    "UPDATE flow_schema_migrations SET checksum='\\x00' WHERE version=2",
-    SchemaDrift::ChecksumMismatch { version: 2 }
+    "UPDATE flow_schema_migrations SET checksum='\\x00' WHERE version = 1",
+    SchemaDrift::ChecksumMismatch { version: 1 }
 );
 drift_test!(
     events_missing,

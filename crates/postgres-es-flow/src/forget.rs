@@ -11,8 +11,7 @@
 //!
 //! # What an aggregate erasure removes
 //!
-//! [`erase_aggregate`] deletes every flow-table row that is keyed on the aggregate — the exact
-//! coverage of migration 3:
+//! [`erase_aggregate`] deletes every flow-table row keyed on the aggregate:
 //!
 //! | table           | what it holds for the aggregate            |
 //! |-----------------|--------------------------------------------|
@@ -165,7 +164,7 @@ where
 /// Deletes the `flow_log` rows of one aggregate and returns how many it deleted (`0` for an
 /// aggregate the log does not know). Calls the SQL function `flow_forget_aggregate`.
 ///
-/// Since migration 3 this erases the aggregate's rows in **every** flow table (the same coverage
+/// This erases the aggregate's rows in **every** flow table (the same coverage
 /// as [`erase_aggregate`], whose `log` count this returns) — the historical name and
 /// `flow_log`-row return kept so the capture trigger's hint and the
 /// [`cqrs_es_flow::is_capture_conflict`] remedy stay stable. See [`erase_aggregate`] for the

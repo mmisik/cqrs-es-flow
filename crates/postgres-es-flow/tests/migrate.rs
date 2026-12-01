@@ -13,8 +13,7 @@ use sqlx::migrate::Migrator;
 
 mod common;
 
-/// An application's sqlx migrations, numbered from 1 like most applications' (so versions 1-3
-/// collide with ours).
+/// An application's sqlx migrations, numbered from 1 so the first collides with ours.
 async fn app_migrator(dir: &str) -> Migrator {
     let path: PathBuf = std::env::temp_dir().join(format!(
         "postgres-es-flow-app-migrations-{}-{dir}",
@@ -345,45 +344,19 @@ fn the_hidden_sqlx_migrator_matches_the_public_scripts() {
     }
 }
 
-// ---- the pin: released migration scripts are immutable ------------------------------------------
-
-/// `(version, description, sha256 hex of the script)` of every shipped migration, as released.
+/// `(version, description, sha256 hex of the script)` of every shipped migration.
 ///
 /// The hash is over the UTF-8 bytes of the script, the same bytes the ledger's checksum covers
-/// (`sha256(convert_to(sql, 'UTF8'))` in `migrate`). Append a row when you add a migration; never
-/// change an existing row after 0.1.
-const PINNED: &[(i64, &str, &str)] = &[
-    (
-        1,
-        "initial",
-        "6a9cd67962f591bbe04be84242ccafebaebf38a92ddbe0cfac6822324f01a9d5",
-    ),
-    (
-        2,
-        "capture_unrepresentable_escapes",
-        "76034023a70a19ac271c1b69dda9f4030dc45feee9d24f5531bdbf399df0ccba",
-    ),
-    (
-        3,
-        "retention_and_erasure",
-        "df4c92f227a8406aa43be70fad5810d7c8396db3546adcbbc0fe385d984b471c",
-    ),
-    (
-        4,
-        "prune_locking",
-        "36ccb89ff6643c26cff086b2f3839659b2cd5bfe14275660530654bcf571077b",
-    ),
-    (
-        5,
-        "capture_status",
-        "c23ad707a5203523015264bd0c7eb98f3eaaeec63f99afaa109b263bd0ecb655",
-    ),
-];
+/// (`sha256(convert_to(sql, 'UTF8'))` in `migrate`).
+const PINNED: &[(i64, &str, &str)] = &[(
+    1,
+    "initial",
+    "858cf39f68d364e2a3c83119c97a60efb4f66844bf271b0515b4e7d7528d3531",
+)];
 
-const FROZEN: &str = "Released migrations are immutable: a database migrated by an earlier \
-    release stores the old checksum, and `migrate` refuses to continue on a mismatch. Add a new \
-    migration instead of editing a script. Before 0.1 is released, an intended change to a script \
-    means updating its row in PINNED in the same commit.";
+const FROZEN: &str = "A database stores the checksum it applied, and `migrate` refuses to \
+    continue on a mismatch. An intentional pre-production baseline reset must update the pin \
+    and document that existing local databases need reprovisioning.";
 
 /// Hex sha256 of a script's UTF-8 bytes.
 fn sha256_hex(sql: &str) -> String {
@@ -407,9 +380,7 @@ fn the_shipped_migration_scripts_match_the_pin() {
     assert_eq!(
         MIGRATIONS.len(),
         PINNED.len(),
-        "MIGRATIONS has {} entries but PINNED has {}: a migration was added or removed. A new \
-         migration gets a new PINNED row (version, description, sha256 hex of its script); a \
-         removed one breaks every database that applied it. {FROZEN}",
+        "MIGRATIONS has {} entries but PINNED has {}. {FROZEN}",
         MIGRATIONS.len(),
         PINNED.len()
     );

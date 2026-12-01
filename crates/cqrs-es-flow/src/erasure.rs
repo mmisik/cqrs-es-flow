@@ -37,8 +37,8 @@
 //! ```
 //!
 //! or from Rust, `postgres_es_flow::forget_aggregate` (with the caller's transaction as the
-//! executor to make both deletions atomic). Since migration 3 of `postgres-es-flow` the forget
-//! hook erases the aggregate's rows in **every** flow table (`flow_log`, `flow_waits`,
+//! executor to make both deletions atomic). The forget hook erases the aggregate's rows in
+//! **every** flow table (`flow_log`, `flow_waits`,
 //! `flow_commands`, its `flow_deadlines` and their history) — `postgres_es_flow::erase_aggregate`
 //! is the same erasure with a per-table report — and `postgres_es_flow::erase_instance` erases
 //! the workflow instances that carried the subject's data separately.
@@ -53,8 +53,7 @@ use cqrs_es::AggregateError;
 pub const CAPTURE_CONFLICT_SQLSTATE: &str = "FLW02";
 
 /// Substring at the start of the message of every capture-conflict refusal (see the [module
-/// docs](self)). Stable, and present since migration 2 of `postgres-es-flow` (older triggers say
-/// `flow_log: ... is already in flow_log` without it).
+/// docs](self)).
 pub const CAPTURE_CONFLICT_MARKER: &str = "flow_capture_conflict";
 
 /// Whether `err` says the commit was refused because the aggregate's events were deleted while

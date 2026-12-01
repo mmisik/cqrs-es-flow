@@ -9,7 +9,7 @@
 -- this flow_log.
 --
 -- Hazards of the capture trigger (see flow_json_to_jsonb, flow_forget_aggregate, flow_log_truncate):
--- NUL escapes in json are replaced by U+FFFD in the copy; re-creating an aggregate whose events
+-- NUL and lone surrogate escapes in json are replaced by U+FFFD in the copy. Re-creating an aggregate whose events
 -- were deleted needs flow_forget_aggregate (else SQLSTATE FLW02); TRUNCATE of the events table
 -- empties flow_log. Not captured when session_replication_role = replica (pg_restore data-only,
 -- logical replication apply): triggers do not fire, see the crate README.
@@ -54,67 +54,101 @@ CREATE TABLE IF NOT EXISTS flow_checkpoints
 );
 
 -- json -> jsonb for the capture copy. The postgres-es events table stores payload and metadata
--- as json, which keeps the text verbatim, including the escape \u0000 (serde_json writes it for
--- a Rust String holding a NUL char). jsonb cannot hold NUL: the plain cast raises SQLSTATE 22P05
--- (untranslatable_character) and the writer's transaction could never commit. Here every real
--- \u0000 escape becomes � (U+FFFD, the replacement character) in the flow_log copy only; the
+-- as json, which keeps the text verbatim; jsonb cannot represent a NUL (`\u0000`, SQLSTATE
+-- 22P05) or a lone surrogate escape (`\ud800`..`\udfff` outside a pair, SQLSTATE 22P02). Here
+-- every such escape becomes � (U+FFFD, the replacement character) in the flow_log copy only; the
 -- row in the events table is not touched.
 --
 -- "Real" means the backslash that starts the escape is itself not escaped, i.e. it is preceded
 -- by an even number of backslashes: the json text "\\u0000" is the six-character string
--- backslash,u,0,0,0,0 (jsonb accepts it) and stays as it is.
+-- backslash,u,0,0,0,0 and stays as it is, and so does "\\ud83d" (an escaped backslash followed
+-- by the literal text u,d,8,3,d).
 --
--- Cost: a text search for the six characters \u0000 (a payload without them goes straight to the
--- cast); only when they occur is the plain cast tried inside a BEGIN ... EXCEPTION block that
--- catches untranslatable_character, and only then is the text rewritten and cast again.
+-- Cost: one regex scan of the text; without a match (the usual payload) the plain cast runs
+-- with no exception block. With a match the plain cast is tried first inside a BEGIN ...
+-- EXCEPTION block (usually the match was a valid surrogate pair or a fake sequence and the cast
+-- just succeeds), and only on 22P05/22P02 is the text rewritten in one pass and cast again.
 CREATE OR REPLACE FUNCTION flow_json_to_jsonb(p_json json) RETURNS jsonb
     LANGUAGE plpgsql
     SET search_path FROM CURRENT
 AS
 $$
+DECLARE
+    v_text  text   := p_json::text;
+    v_len   integer := length(v_text);
+    v_head  integer;  -- first character not yet appended to v_out
+    v_bs    integer;  -- position of the next backslash at or after v_head (0 = none)
+    v_run   integer;  -- length of the backslash run at v_bs
+    v_pairs integer;  -- backslashes of the run that are escaped pairs (an even prefix)
+    v_out   text;
+    v_bytes bytea;
+    v_cp    integer;  -- the code point of the escape at v_head
+    v_next  integer;  -- the code point of the escape after it (pair check)
 BEGIN
-    IF strpos(p_json::text, '\u0000') = 0 THEN
+    -- No NUL or surrogate escape anywhere (not even a fake one behind an escaped backslash):
+    -- the plain cast is safe.
+    IF v_text !~ '\\u(0000|[dD][89abcdefABCDEF][0-9a-fA-F]{2})' THEN
         RETURN p_json::jsonb;
     END IF;
     BEGIN
         RETURN p_json::jsonb;
     EXCEPTION
-        WHEN untranslatable_character THEN
-            -- (?<!\\) (\\\\)* \\u0000: an unescaped backslash starts the escape. The
-            -- replacement keeps the pairs (\1) and writes the json escape � (the doubled
-            -- backslash in the replacement string is one literal backslash).
-            RETURN regexp_replace(p_json::text,
-                                  '(?<!\\)((?:\\\\)*)\\u0000',
-                                  '\1' || chr(92) || chr(92) || 'ufffd',
-                                  'g')::jsonb;
+        WHEN untranslatable_character OR invalid_text_representation THEN
+            v_out  := '';
+            v_head := 1;
+            LOOP
+                v_bs := strpos(substr(v_text, v_head), '\');
+                EXIT WHEN v_bs = 0;
+                v_bs := v_head + v_bs - 1;
+                v_run := 0;
+                WHILE substr(v_text, v_bs + v_run, 1) = '\' LOOP
+                    v_run := v_run + 1;
+                END LOOP;
+                v_pairs := v_run - (v_run % 2);
+                -- The literal stretch before the run and the escaped-backslash pairs stay.
+                v_out := v_out || substr(v_text, v_head, v_bs - v_head);
+                IF v_pairs > 0 THEN
+                    v_out := v_out || repeat('\', v_pairs);
+                END IF;
+                v_head := v_bs + v_pairs;
+                EXIT WHEN v_head > v_len;  -- a trailing backslash cannot survive json input
+                IF substr(v_text, v_head, 2) = '\u' THEN
+                    v_bytes := decode(substr(v_text, v_head + 2, 4), 'hex');
+                    v_cp := get_byte(v_bytes, 0) * 256 + get_byte(v_bytes, 1);
+                    IF v_cp = 0 THEN
+                        v_out  := v_out || '\ufffd';
+                        v_head := v_head + 6;
+                    ELSIF v_cp >= 55296 AND v_cp <= 56319 THEN  -- D800..DBFF high surrogate
+                        -- A valid pair needs a low surrogate escape right after it.
+                        IF substr(v_text, v_head + 6, 2) = '\u' THEN
+                            v_bytes := decode(substr(v_text, v_head + 8, 4), 'hex');
+                            v_next := get_byte(v_bytes, 0) * 256 + get_byte(v_bytes, 1);
+                            IF v_next >= 56320 AND v_next <= 57343 THEN  -- DC00..DFFF
+                                v_out  := v_out || substr(v_text, v_head, 12);  -- the pair stays
+                                v_head := v_head + 12;
+                            ELSE
+                                v_out  := v_out || '\ufffd';
+                                v_head := v_head + 6;
+                            END IF;
+                        ELSE
+                            v_out  := v_out || '\ufffd';
+                            v_head := v_head + 6;
+                        END IF;
+                    ELSIF v_cp >= 56320 AND v_cp <= 57343 THEN  -- DC00..DFFF, lone low surrogate
+                        v_out  := v_out || '\ufffd';
+                        v_head := v_head + 6;
+                    ELSE
+                        v_out  := v_out || substr(v_text, v_head, 6);
+                        v_head := v_head + 6;
+                    END IF;
+                ELSE
+                    -- \" \\ \/ \b \f \n \r \t: not something jsonb rejects.
+                    v_out  := v_out || substr(v_text, v_head, 2);
+                    v_head := v_head + 2;
+                END IF;
+            END LOOP;
+            RETURN (v_out || substr(v_text, v_head))::jsonb;
     END;
-END
-$$;
-
--- Erases the flow_log copy of one aggregate and returns how many rows it deleted.
---
--- flow_log is a second, permanent copy of every event payload and metadata, so this is the
--- erasure hook for it. It does not touch the events table: delete the aggregate's events in the
--- same transaction (DELETE ... WHERE aggregate_type = .. AND aggregate_id = ..) and call this
--- function there. It is also what makes an aggregate id usable again after its events were
--- deleted: the capture trigger refuses (SQLSTATE FLW02) an event whose
--- (aggregate_type, aggregate_id, sequence) is still in flow_log.
---
--- Events of the aggregate that a subscription has not consumed yet are never delivered once
--- they are gone from flow_log. Checkpoints are positions, not row references, so they stay valid.
-CREATE OR REPLACE FUNCTION flow_forget_aggregate(p_aggregate_type text, p_aggregate_id text) RETURNS bigint
-    LANGUAGE plpgsql
-    SET search_path FROM CURRENT
-AS
-$$
-DECLARE
-    v_rows bigint;
-BEGIN
-    DELETE FROM flow_log
-     WHERE aggregate_type = p_aggregate_type
-       AND aggregate_id = p_aggregate_id;
-    GET DIAGNOSTICS v_rows = ROW_COUNT;
-    RETURN v_rows;
 END
 $$;
 
@@ -181,6 +215,12 @@ CREATE INDEX IF NOT EXISTS flow_sagas_due ON flow_sagas (run_at)
     WHERE status IN ('ready', 'waiting');
 CREATE INDEX IF NOT EXISTS flow_sagas_lease ON flow_sagas (claimed_until)
     WHERE status = 'running';
+-- Stable bounded owner diagnostics, in each supported ordering direction.
+CREATE INDEX IF NOT EXISTS flow_sagas_diag_updated_asc ON flow_sagas (updated_at ASC, saga COLLATE "C" ASC, id ASC);
+CREATE INDEX IF NOT EXISTS flow_sagas_diag_updated_desc ON flow_sagas (updated_at DESC, saga COLLATE "C" ASC, id ASC);
+CREATE INDEX IF NOT EXISTS flow_sagas_diag_created_asc ON flow_sagas (created_at ASC, saga COLLATE "C" ASC, id ASC);
+CREATE INDEX IF NOT EXISTS flow_sagas_diag_created_desc ON flow_sagas (created_at DESC, saga COLLATE "C" ASC, id ASC);
+
 CREATE INDEX IF NOT EXISTS flow_sagas_by_step ON flow_sagas (saga, step, status);
 CREATE INDEX IF NOT EXISTS flow_sagas_correlation ON flow_sagas (correlation_id)
     WHERE correlation_id IS NOT NULL;
@@ -362,13 +402,15 @@ BEGIN
     GET DIAGNOSTICS v_rows = ROW_COUNT;
     IF v_rows = 0 THEN
         -- The events table accepted a row whose key flow_log already holds: the aggregate's events
-        -- were deleted without flow_forget_aggregate. Not 23505 (see the FLW01 note above).
+        -- were deleted without flow_forget_aggregate. Not 23505 (see the FLW01 note in 0001):
+        -- postgres-es turns 23505 into a retryable AggregateConflict and the caller would retry
+        -- forever. The stable marker lets cqrs_es_flow::is_capture_conflict recognise it.
         RAISE EXCEPTION USING
             ERRCODE = 'FLW02',
             MESSAGE = format(
-                'flow_log: %s/%s sequence %s is already in flow_log; the aggregate''s events were deleted without forgetting it',
+                'flow_capture_conflict: %s/%s sequence %s is already in flow_log; the aggregate''s events were deleted without forgetting it',
                 NEW.aggregate_type, NEW.aggregate_id, NEW.sequence),
-            HINT = 'Delete the aggregate''s events and call flow_forget_aggregate(aggregate_type, aggregate_id) in the same transaction.';
+            HINT = 'Erase the stale flow_log copy with flow_forget_aggregate(aggregate_type, aggregate_id) - never by hand - and retry the write.';
     END IF;
 
     IF 'notify' = ANY (v_args) THEN
@@ -892,3 +934,229 @@ BEGIN
     RETURN v_rows;
 END
 $$;
+
+-- Decode exactly the NUL-terminated arguments that CREATE TRIGGER stores.
+CREATE FUNCTION flow_capture_status(p_rel regclass)
+RETURNS TABLE(enabled "char", options text[], truncate_trigger boolean, registered boolean)
+LANGUAGE plpgsql STABLE SET search_path FROM CURRENT AS $$
+DECLARE
+    v_registered boolean := false;
+BEGIN
+    IF to_regclass('flow_capture_tables') IS NOT NULL THEN
+        SELECT EXISTS (SELECT 1 FROM flow_capture_tables r
+                       JOIN pg_class c ON c.oid = p_rel
+                       JOIN pg_namespace n ON n.oid = c.relnamespace
+                      WHERE r.events_table = format('%I.%I', n.nspname, c.relname))
+          INTO v_registered;
+    END IF;
+    RETURN QUERY
+    SELECT t.tgenabled,
+           CASE WHEN t.oid IS NULL THEN NULL ELSE ARRAY(
+             SELECT convert_from(substring(t.tgargs FROM starts.pos + 1 FOR ends.pos - starts.pos),
+                                 current_setting('server_encoding'))
+               FROM (SELECT pos, lag(pos, 1, -1) OVER (ORDER BY pos) + 1 AS pos_start
+                       FROM generate_series(0, length(t.tgargs) - 1) pos
+                      WHERE get_byte(t.tgargs, pos) = 0) ends
+               CROSS JOIN LATERAL (SELECT ends.pos_start AS pos) starts
+              ORDER BY ends.pos
+           ) END,
+           EXISTS (SELECT 1 FROM pg_trigger x
+                    WHERE x.tgrelid = p_rel AND x.tgname = 'flow_log_truncate'
+                      AND NOT x.tgisinternal AND x.tgtype = 32
+                      AND x.tgfoid = to_regprocedure('flow_log_truncate()')
+                      AND x.tgenabled IN ('O', 'A')),
+           v_registered
+      FROM (SELECT 1) seed
+      LEFT JOIN pg_trigger t ON t.tgrelid = p_rel AND t.tgname = 'flow_log_capture'
+       AND NOT t.tgisinternal AND t.tgtype = 5
+       AND t.tgfoid = to_regprocedure('flow_log_capture()');
+END
+$$;
+
+-- Erases every row ONE AGGREGATE has in any flow table, in the caller's transaction, and
+-- returns how many rows each table lost. This covers the log, waits targeting the aggregate,
+-- command IDs, owned deadlines and their history. The caller erases source events and any
+-- affected workflow instances separately in the same transaction. To reuse an aggregate ID,
+-- this is the remedy for the capture trigger's refusal (SQLSTATE FLW02,
+-- `flow_capture_conflict:`; cqrs_es_flow::is_capture_conflict recognises it through postgres-es).
+--
+-- Plain SQL: `SELECT * FROM flow_erase_aggregate('Customer', 'c-42')`. From Rust:
+-- postgres_es_flow::erase_aggregate, or flow_forget_aggregate for just the flow_log count.
+CREATE OR REPLACE FUNCTION flow_erase_aggregate(p_aggregate_type text, p_aggregate_id text)
+    RETURNS TABLE (log_rows bigint, wait_rows bigint, command_rows bigint, deadline_rows bigint,
+                   deadline_history_rows bigint)
+    LANGUAGE plpgsql
+    SET search_path FROM CURRENT
+AS
+$$
+DECLARE
+    v_deadline_ids uuid[];
+BEGIN
+    log_rows := 0;
+    wait_rows := 0;
+    command_rows := 0;
+    deadline_rows := 0;
+    deadline_history_rows := 0;
+    -- The payload copy: the reason erasure exists. Also removes the strict_order guard's view
+    -- of the aggregate, so the re-created aggregate starts at sequence 0 without parking.
+    DELETE FROM flow_log
+     WHERE aggregate_type = p_aggregate_type
+       AND aggregate_id = p_aggregate_id;
+    GET DIAGNOSTICS log_rows = ROW_COUNT;
+
+    -- Armed waits and hints whose TARGET is this aggregate. The instances behind them are not
+    -- touched: a wait loses its row and so can never be woken by the erased aggregate's events
+    -- (they are gone), while its own expiry (flow_sagas.run_at) still fires and wakes it with
+    -- WaitExpired. A wait without an expiry never wakes: handle such instances in your erasure
+    -- workflow (erase or terminate them).
+    DELETE FROM flow_waits
+     WHERE aggregate_type = p_aggregate_type
+       AND aggregate_id = p_aggregate_id;
+    GET DIAGNOSTICS wait_rows = ROW_COUNT;
+
+    -- The command ledger: ids only (command_id, tx, recorded_at), but the aggregate id itself
+    -- may be personal data. Removing them also lets the re-created aggregate's ledger accept a
+    -- command id again (the documented tradeoff: a redelivered old command is not deduped).
+    DELETE FROM flow_commands
+     WHERE aggregate_type = p_aggregate_type
+       AND aggregate_id = p_aggregate_id;
+    GET DIAGNOSTICS command_rows = ROW_COUNT;
+
+    -- Deadlines the aggregate owns (DeadlineOwner::for_aggregate): each row carries a payload
+    -- (the Elapsed data the owner receives), and their delivery would send commands to the
+    -- erased aggregate. Their history rows (subject_id = deadline id) carry delivery detail.
+    SELECT array_agg(id) INTO v_deadline_ids
+      FROM flow_deadlines
+     WHERE owner_type = p_aggregate_type
+       AND owner_id = p_aggregate_id;
+    IF v_deadline_ids IS NOT NULL THEN
+        DELETE FROM flow_history
+         WHERE subject_id = ANY (v_deadline_ids);
+        GET DIAGNOSTICS deadline_history_rows = ROW_COUNT;
+        DELETE FROM flow_deadlines
+         WHERE id = ANY (v_deadline_ids);
+        GET DIAGNOSTICS deadline_rows = ROW_COUNT;
+    END IF;
+    RETURN NEXT;
+END
+$$;
+
+-- Erases ONE workflow instance's rows: the flow_sagas row (state, initial state, wake - which
+-- holds the whole waking event - correlation id, last error), its flow_waits row and its
+-- flow_history rows. Returns how many rows each table lost (saga_rows = 0 for an unknown id).
+--
+-- This is the instance-side half of an erasure: after deleting an aggregate's events and its
+-- flow rows (flow_erase_aggregate), erase the workflow instances that carried the subject's
+-- data - this library cannot know which those are. Erasing a live (ready/running/waiting)
+-- instance drops it mid-flight: its claimed step loses its row (ClaimLost) and its pending
+-- commands may still land on the aggregates they were sent to. Prefer finishing, cancelling or
+-- restarting such an instance first, then erase it.
+CREATE OR REPLACE FUNCTION flow_erase_instance(p_instance_id uuid)
+    RETURNS TABLE (saga_rows bigint, wait_rows bigint, history_rows bigint)
+    LANGUAGE plpgsql
+    SET search_path FROM CURRENT
+AS
+$$
+BEGIN
+    saga_rows := 0;
+    wait_rows := 0;
+    history_rows := 0;
+    DELETE FROM flow_waits
+     WHERE instance_id = p_instance_id;
+    GET DIAGNOSTICS wait_rows = ROW_COUNT;
+    DELETE FROM flow_history
+     WHERE subject_id = p_instance_id;
+    GET DIAGNOSTICS history_rows = ROW_COUNT;
+    DELETE FROM flow_sagas
+     WHERE id = p_instance_id;
+    GET DIAGNOSTICS saga_rows = ROW_COUNT;
+    RETURN NEXT;
+END
+$$;
+
+-- Erases the flow rows of one aggregate and returns how many flow_log rows it deleted (`0` for
+-- an aggregate the log does not know). The erasure scope is the same as flow_erase_aggregate.
+CREATE OR REPLACE FUNCTION flow_forget_aggregate(p_aggregate_type text, p_aggregate_id text) RETURNS bigint
+    LANGUAGE plpgsql
+    SET search_path FROM CURRENT
+AS
+$$
+DECLARE
+    v_log bigint;
+BEGIN
+    SELECT e.log_rows INTO v_log
+      FROM flow_erase_aggregate(p_aggregate_type, p_aggregate_id) e;
+    RETURN v_log;
+END
+$$;
+
+-- One batch of the command-ledger prune: deletes at most p_batch flow_commands rows recorded
+-- before p_older_than and returns how many it deleted. Call until it returns fewer than
+-- p_batch (then the table has nothing older left), in the caller's transaction - with a pool,
+-- every call commits on its own. Rows are never updated, so the ctid select is stable; a
+-- concurrent insert of a row under the cutoff is picked up by a later batch. A pruned id can
+-- be accepted again: the ledger forgets it (the documented retention tradeoff - keep the age
+-- far above any retry window; the worker's retries are bounded, backoff capped).
+CREATE OR REPLACE FUNCTION flow_prune_commands_step(p_older_than timestamptz, p_batch bigint)
+    RETURNS bigint
+    LANGUAGE plpgsql
+    SET search_path FROM CURRENT
+AS
+$$
+DECLARE
+    v_rows bigint := 0;
+BEGIN
+    DELETE FROM flow_commands
+     WHERE ctid IN (SELECT c.ctid
+                      FROM flow_commands c
+                     WHERE c.recorded_at < p_older_than
+                     LIMIT p_batch);
+    GET DIAGNOSTICS v_rows = ROW_COUNT;
+    RETURN v_rows;
+END
+$$;
+
+-- Prune finished instances oldest first in bounded batches. Lock each candidate through
+-- the deletes so a concurrent operator retry either makes the row ineligible or finds it
+-- gone. Return counts for the removed instances, waits and history.
+CREATE OR REPLACE FUNCTION flow_prune_finished_instances_step(p_older_than timestamptz,
+                                                              p_batch bigint)
+    RETURNS TABLE (instance_rows bigint, wait_rows bigint, history_rows bigint)
+    LANGUAGE plpgsql
+    SET search_path FROM CURRENT
+AS
+$$
+DECLARE
+    v_ids uuid[];
+BEGIN
+    instance_rows := 0;
+    wait_rows := 0;
+    history_rows := 0;
+    SELECT array_agg(s.id) INTO v_ids
+      FROM (SELECT id
+              FROM flow_sagas
+             WHERE status IN ('completed', 'failed', 'cancelled')
+               AND updated_at <= p_older_than
+             ORDER BY updated_at
+             LIMIT p_batch
+             FOR NO KEY UPDATE) s;
+    IF v_ids IS NOT NULL THEN
+        DELETE FROM flow_waits
+         WHERE instance_id = ANY (v_ids);
+        GET DIAGNOSTICS wait_rows = ROW_COUNT;
+        DELETE FROM flow_history
+         WHERE subject_id = ANY (v_ids);
+        GET DIAGNOSTICS history_rows = ROW_COUNT;
+        DELETE FROM flow_sagas
+         WHERE id = ANY (v_ids);
+        GET DIAGNOSTICS instance_rows = ROW_COUNT;
+    END IF;
+    RETURN NEXT;
+END
+$$;
+
+-- The finished-instance scan of flow_prune_finished_instances_step, and the owner scan of
+-- flow_erase_aggregate's deadline branch.
+CREATE INDEX IF NOT EXISTS flow_sagas_finished ON flow_sagas (updated_at)
+    WHERE status IN ('completed', 'failed', 'cancelled');
+CREATE INDEX IF NOT EXISTS flow_deadlines_owner ON flow_deadlines (owner_type, owner_id);

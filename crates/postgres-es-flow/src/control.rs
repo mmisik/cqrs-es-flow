@@ -101,7 +101,7 @@ pub(crate) async fn operate(
     now: DateTime<Utc>,
 ) -> Result<OperationOutcome, FlowError> {
     let mut tx = store.pool.begin().await.map_err(storage)?;
-    let outcome = operate_in_transaction(store, &mut *tx, action, now).await?;
+    let outcome = operate_in_transaction(store, &mut tx, action, now).await?;
     tx.commit().await.map_err(storage)?;
     Ok(outcome)
 }

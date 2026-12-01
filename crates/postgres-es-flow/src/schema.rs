@@ -28,39 +28,13 @@ pub struct Migration {
 /// migrated this way has no `flow_schema_migrations` ledger, so do not call [`migrate`] on it
 /// afterwards. Calling it would try to apply the scripts a second time. Pick one of the two.
 ///
-/// New releases append migrations; the scripts of earlier versions stay as they are.
-pub const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        description: "initial",
-        sql: include_str!("../migrations/0001_initial.sql"),
-    },
-    Migration {
-        version: 2,
-        description: "capture_unrepresentable_escapes",
-        sql: include_str!("../migrations/0002_capture_unrepresentable_escapes.sql"),
-    },
-    Migration {
-        version: 3,
-        description: "retention_and_erasure",
-        sql: include_str!("../migrations/0003_retention_and_erasure.sql"),
-    },
-    Migration {
-        version: 4,
-        description: "prune_locking",
-        sql: include_str!("../migrations/0004_prune_locking.sql"),
-    },
-    Migration {
-        version: 5,
-        description: "capture_status",
-        sql: include_str!("../migrations/0005_capture_status.sql"),
-    },
-    Migration {
-        version: 6,
-        description: "diagnostic_order",
-        sql: include_str!("../migrations/0006_diagnostic_order.sql"),
-    },
-];
+/// The current baseline is for fresh databases. Earlier development schemas must be
+/// reprovisioned before applying it.
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    description: "initial",
+    sql: include_str!("../migrations/0001_initial.sql"),
+}];
 
 /// The transaction-level advisory lock key that serializes [`migrate`] across processes
 /// (`pg_advisory_xact_lock(key)`): the bytes of `"cqrsflow"`. An application that takes
@@ -136,7 +110,7 @@ async fn applied(conn: &mut PgConnection, migration: &Migration) -> Result<bool,
 ///
 /// * [`FlowError::Invalid`] naming the version if an applied migration's script differs from
 ///   the one this crate ships (its checksum changed), or if the ledger lists a version this
-///   crate does not know (the database was migrated by a newer release). Nothing is changed.
+///   crate does not know. Nothing is changed.
 /// * [`FlowError::Storage`] if a statement fails; that migration's transaction rolls back and
 ///   the earlier ones stay applied.
 ///
@@ -161,7 +135,7 @@ pub async fn migrate(pool: &PgPool) -> Result<(), FlowError> {
     {
         return Err(FlowError::Invalid(format!(
             "flow_schema_migrations lists migration {unknown}, which this version of \
-             postgres-es-flow does not know (the database was migrated by a newer release)"
+             postgres-es-flow does not know"
         )));
     }
     for migration in MIGRATIONS {

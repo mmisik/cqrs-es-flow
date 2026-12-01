@@ -225,7 +225,7 @@ the event. Three situations need to be known.
 
   From Rust: `postgres_es_flow::forget_aggregate` (or `erase_aggregate`, the same erasure with
   the per-table report) with your transaction as the executor, or `PgFlowStore::forget_aggregate`
-  on the pool. Since migration 3 `flow_forget_aggregate` erases the aggregate's rows in **every**
+  on the pool. `flow_forget_aggregate` erases the aggregate's rows in **every**
   flow table (`flow_log`, `flow_waits`, `flow_commands`, its `flow_deadlines` and their history
   — see "Retention and erasure" below), not only the log copy: the re-created aggregate's id is
   writable, its ledger accepts its command ids again, and no command id of the erased aggregate
@@ -353,8 +353,8 @@ and its `wake` (the whole event that woke it); `flow_history` keeps the step his
 details; `flow_waits` arms the waits; `flow_deadlines` carries deadline payloads;
 `flow_commands` keeps the command ledger's ids (no payloads — but the aggregate id itself may be
 personal data). Deleting an event from the postgres-es `events` table deletes none of these.
-Migration 3 (`0003_retention_and_erasure.sql`) adds the erasure and pruning helpers; nothing
-else prunes anything.
+The initial schema includes the erasure and pruning helpers. Call the prune helpers from a
+scheduled job to enforce retention.
 
 ### Erasing an aggregate
 
@@ -395,7 +395,7 @@ re-creation fails with the capture conflict (SQLSTATE `FLW02`, marker
 [`cqrs_es_flow::is_capture_conflict`](https://docs.rs/cqrs-es-flow) recognises, and the remedy
 is exactly `flow_erase_aggregate` (see "What the capture trigger does to your events" above).
 `flow_forget_aggregate(type, id)` / `forget_aggregate` keep their old name and signature (the
-number of `flow_log` rows erased) but run the same full erasure since migration 3.
+number of `flow_log` rows erased) but run the same full erasure.
 
 ### Erasing workflow instances (erase vs anonymise)
 
@@ -441,7 +441,7 @@ your transaction instead. The options (`PruneOptions`, defaults shown):
   defensively — any `flow_waits` row. Finished instances are terminal for the Worker (the due
   queue never claims them), so a prune cannot fight it; they are **not** terminal for the
   operator (`Retry` reanimates a `failed` instance), so the prune locks its batch: the batch
-  SELECT takes `FOR NO KEY UPDATE` on the candidate rows (migration 4), which serializes it
+  SELECT takes `FOR NO KEY UPDATE` on the candidate rows, which serializes it
   against `operate`'s `FOR UPDATE` — a retry that committed before the pick is seen (`ready`
   is not selected), a retry committing while the pick runs is re-checked under the lock and
   skipped, and a retry arriving behind the pick waits for the row lock and answers `NotFound`.
@@ -450,7 +450,7 @@ your transaction instead. The options (`PruneOptions`, defaults shown):
   `parent_id`/`root_id` pointing at a deleted id (informational columns, no foreign key).
 * `batch_size: 1_000` — rows deleted per batch statement (a ctid-bounded `DELETE`; the SQL
   surface is `flow_prune_commands_step(cutoff, batch)` and
-  `flow_prune_finished_instances_step(cutoff, batch)` (migration 4: the batch is picked under
+  `flow_prune_finished_instances_step(cutoff, batch)` (the batch is picked under
   `FOR NO KEY UPDATE`, oldest first), one batch per call, for raw-SQL jobs).
 * `max_batches: None` — bound on batch statements per call (counted across both jobs); `None`
   runs until both jobs are done. The report (`PruneReport`) carries the per-table counts, the
@@ -617,25 +617,21 @@ processes may call it at once, and it is idempotent. If a script that was alread
 longer matches the one this version ships, or the ledger lists a migration this version does not
 know, it stops with an error naming the version and changes nothing.
 
-The migrations are plain SQL, applied in order: `0001_initial.sql` creates the complete Flow
-schema in one transaction, `0002_capture_unrepresentable_escapes.sql` (migration 2) hardens the
-capture against the Unicode escapes `jsonb` cannot represent and marks the capture-conflict
-refusal with the `flow_capture_conflict:` marker, and
-`0003_retention_and_erasure.sql` (migration 3) adds the erasure across every flow table
-(`flow_erase_aggregate`, the full-coverage `flow_forget_aggregate`, `flow_erase_instance`) and
-the retention prune (`flow_prune_commands_step`, `flow_prune_finished_instances_step`).
+`0001_initial.sql` creates the complete Flow schema in one transaction. If a local development
+database was provisioned with the earlier split migrations, reprovision it with the consolidated
+baseline. The ledger records the earlier scripts and `migrate` and `verify` reject that schema.
 
 If you manage your schema with another tool (Flyway, `refinery`, `psql`, ...), take the scripts
 from `postgres_es_flow::MIGRATIONS` (an ordered slice of `version`, `description`, `sql`), apply
 each once, in order, and do not call `migrate` on that database: applying them yourself skips our
-ledger, so `migrate` would try to apply them again. Later releases append migrations to the list.
+ledger, so `migrate` would try to apply them again.
 
 ## Layout
 
 | File | |
 |---|---|
 | `src/schema.rs` | `migrate`, `MIGRATIONS`, the `flow_schema_migrations` ledger |
-| `migrations/0001_initial.sql` | Event log, capture and command ledgers, workflows, waits, deadlines, restore functions, and projection ownership |
+| `migrations/0001_initial.sql` | Complete Flow schema, including capture, workflow diagnostics, erasure, retention, and restore helpers |
 | `src/install.rs`, `src/forget.rs`, `src/prune.rs`, `src/restore.rs` | `install_capture`, `erase_aggregate` / `forget_aggregate` / `erase_instance`, `prune`, `rebase_after_logical_restore`, `committed_head` |
 | `src/view.rs` | `PgViewHandler` |
 | `src/log.rs` | gap-safe batch read with the ordering guard, peek |
