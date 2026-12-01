@@ -9,17 +9,20 @@ and share a version.
 
 ## [Unreleased]
 
-### Changed
-
-* Consolidated the PostgreSQL schema into `0001_initial.sql`, including capture verification,
-  erasure, retention, and workflow diagnostic indexes. Reprovision development databases
-  created with the earlier split migrations before running `migrate` or `verify`.
+## [0.2.1] - 2026-12-02
 
 ### Added
 
 * PostgreSQL workflow diagnostics and operator controls that can share the caller's
   transaction. Restarting a terminated workflow can create a child linked to its parent,
   and parked retries can be expedited in the same transaction.
+
+### Changed
+
+* Consolidated the PostgreSQL schema into `0001_initial.sql`, including capture verification,
+  erasure, retention, and workflow diagnostic indexes. Reprovision development databases
+  created with the earlier split migrations before running `migrate` or `verify`.
+* Updated the main README to use the checkout workflow as its getting-started example.
 
 ## [0.1.6] - 2026-11-30
 
