@@ -225,3 +225,61 @@ async fn notify_is_opt_in(pool: PgPool) {
     let more = tokio::time::timeout(std::time::Duration::from_millis(300), listener.recv()).await;
     assert!(more.is_err(), "notifications are folded per transaction");
 }
+
+/// Services storing their event payload/metadata as `jsonb`
+/// plan the backfill and the trigger's `flow_json_to_jsonb(NEW.…)` calls against the `jsonb`
+/// overload from migration 0002. Function resolution is static, so without it `install_capture`
+/// fails before any row is copied — the overload is what makes such tables installable.
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn captures_jsonb_event_tables(pool: PgPool) {
+    sqlx::query(
+        "CREATE TABLE events
+        (
+            aggregate_type text                         NOT NULL,
+            aggregate_id   text                         NOT NULL,
+            sequence       bigint CHECK (sequence >= 0) NOT NULL,
+            event_type     text                         NOT NULL,
+            event_version  text                         NOT NULL,
+            payload        jsonb                        NOT NULL,
+            metadata       jsonb                        NOT NULL,
+            PRIMARY KEY (aggregate_type, aggregate_id, sequence)
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // One existing event, so the backfill's INSERT .. SELECT must plan (and run).
+    sqlx::query(
+        "INSERT INTO events (aggregate_type, aggregate_id, sequence, event_type, event_version, payload, metadata)
+         VALUES ('T', 'a', 1, 'E', '1', '{\"k\":1}', '{\"flow.command_id\":\"c-1\"}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let copied = install_capture(&pool, "events", CaptureOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(copied, 1, "the existing jsonb event is backfilled");
+    let (log_payload, log_metadata): (serde_json::Value, serde_json::Value) = sqlx::query_as(
+        "SELECT payload, metadata FROM flow_log WHERE aggregate_type = 'T' AND aggregate_id = 'a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(log_payload, serde_json::json!({ "k": 1 }));
+    assert_eq!(
+        log_metadata,
+        serde_json::json!({ "flow.command_id": "c-1" })
+    );
+
+    // Live appends resolve the trigger's jsonb calls against the same overload.
+    sqlx::query(
+        "INSERT INTO events (aggregate_type, aggregate_id, sequence, event_type, event_version, payload, metadata)
+         VALUES ('T', 'a', 2, 'E', '1', '{\"k\":2}', '{}')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(flow_log_count(&pool).await, 2);
+}

@@ -564,3 +564,93 @@ async fn the_capture_conflict_remedy_works_through_erase_aggregate(pool: PgPool)
     let info = rt.store().subscription("sink").await.unwrap().unwrap();
     assert!(!info.parked);
 }
+
+/// The metadata half of an erasure: `erase_event_metadata` redacts the subject's attribution
+/// out of the affected rows **in place** — the rows themselves stay, because `flow_log` is
+/// the subscriptions' delivery feed and deleting one would gap the sequence and park the
+/// reader. Rows carrying another subject's value, rows without the key, and everything else
+/// survive; a repeat and an unknown key redact nothing.
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn erase_event_metadata_removes_the_attributed_copies_only(pool: PgPool) {
+    for (atype, aid, seq, metadata) in [
+        ("Order", "o-1", 1i64, r#"{"actor_sub": "s-42"}"#),
+        (
+            "Cart",
+            "c-1",
+            1,
+            r#"{"actor_sub": "s-42", "actor_role": "user"}"#,
+        ),
+        ("Order", "o-2", 1, r#"{"actor_sub": "s-other"}"#),
+        ("Order", "o-3", 1, r#"{"actor_role": "user"}"#),
+    ] {
+        sqlx::query(
+            "INSERT INTO flow_log \
+             (aggregate_type, aggregate_id, sequence, event_type, event_version, payload, metadata) \
+             VALUES ($1, $2, $3, 'Placed', '1', '{}', $4::jsonb)",
+        )
+        .bind(atype)
+        .bind(aid)
+        .bind(seq)
+        .bind(metadata)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let redacted = postgres_es_flow::erase_event_metadata(&pool, "actor_sub", "s-42")
+        .await
+        .unwrap();
+    assert_eq!(
+        redacted, 2,
+        "the subject's attributed copies, wherever they sit"
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM flow_log WHERE metadata ->> 'actor_sub' = 's-42'"
+        )
+        .await,
+        0,
+        "no attributed copy survives"
+    );
+    // The rows STAY — the delivery feed's sequence stays intact; only the key is gone, and
+    // every other metadata key of a redacted row is preserved.
+    assert_eq!(
+        scalar(&pool, "SELECT count(*) FROM flow_log").await,
+        4,
+        "redaction removes the key, never the row"
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM flow_log \
+             WHERE aggregate_id = 'c-1' AND metadata ->> 'actor_role' = 'user'"
+        )
+        .await,
+        1,
+        "a redacted row's other metadata keys survive"
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM flow_log WHERE metadata ->> 'actor_sub' = 's-other'"
+        )
+        .await,
+        1,
+        "another subject's attribution survives"
+    );
+    assert_eq!(
+        postgres_es_flow::erase_event_metadata(&pool, "actor_sub", "s-42")
+            .await
+            .unwrap(),
+        0,
+        "a repeat redacts nothing"
+    );
+    assert_eq!(
+        postgres_es_flow::erase_event_metadata(&pool, "no_such_key", "s-42")
+            .await
+            .unwrap(),
+        0,
+        "an unknown key deletes nothing"
+    );
+}

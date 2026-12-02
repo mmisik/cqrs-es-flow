@@ -667,7 +667,18 @@ pub async fn an_ordering_violation_delivers_the_safe_prefix_then_reports_it<H: H
     let mut tx = begin(h, "s").await;
     match tx.read_batch(100).await {
         Err(FlowError::OrderingViolation(message)) => {
-            assert!(message.contains("victim"), "names the aggregate: {message}");
+            // The message names the offending row by aggregate type, sequence and
+            // `(tx, position)` — never by aggregate id: an id is subject-linked for
+            // several aggregate types, and this text lands in logs and
+            // `flow_checkpoints.last_error`.
+            assert!(
+                message.contains("Counter") && message.contains("sequence 2"),
+                "names the offending row by type and sequence: {message}"
+            );
+            assert!(
+                !message.contains("victim"),
+                "the aggregate id must not appear: {message}"
+            );
         }
         other => panic!("expected OrderingViolation with no safe prefix left, got {other:?}"),
     }

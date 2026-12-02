@@ -115,8 +115,11 @@ async fn early_xid_writer_parks_immediately_after_safe_prefix(pool: PgPool) {
     assert_eq!(info.attempts, 1, "parked at once, no retry budget spent");
     assert!(
         info.last_error.as_deref().is_some_and(
-            |e| e.contains("A sequence 2") && e.contains("sorts before its predecessor")
+            |e| e.contains("Acct sequence 2") && e.contains("sorts before its predecessor")
         ),
+        // The message names the offending row by aggregate type and sequence, never by
+        // aggregate id: ids are subject-linked and this text
+        // lands in logs as well as `flow_checkpoints.last_error`.
         "{:?}",
         info.last_error
     );
@@ -146,7 +149,8 @@ async fn early_xid_writer_parks_immediately_after_safe_prefix(pool: PgPool) {
         .unwrap()
         .expect("resumed");
     match tx.read_batch(100).await {
-        Err(FlowError::OrderingViolation(m)) => assert!(m.contains("A sequence 2"), "{m}"),
+        // Type + sequence, never the aggregate id (see the parked-error assertion above).
+        Err(FlowError::OrderingViolation(m)) => assert!(m.contains("Acct sequence 2"), "{m}"),
         other => panic!("expected OrderingViolation, got {other:?}"),
     }
     tx.rollback().await.unwrap();

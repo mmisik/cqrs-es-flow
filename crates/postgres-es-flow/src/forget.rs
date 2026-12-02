@@ -213,6 +213,52 @@ where
     })
 }
 
+/// Redacts the subject attribution out of the `flow_log` rows whose metadata carries `value`
+/// under `key` — across **every** aggregate type — and returns how many rows it redacted.
+/// Calls the SQL function `flow_erase_event_metadata`.
+///
+/// The rows **stay**: `flow_log` is the subscriptions' delivery feed in `(tx, position)`
+/// order, and deleting a row would leave the next event without its predecessor — the reader
+/// parks the subscription on that gap. Redaction removes only `key` from each row's metadata
+/// in place; the event's payload, its other metadata keys and the sequence all stay.
+///
+/// Event metadata is envelope data stored in the clear (only payloads are sealed), so a
+/// subject's attribution in it survives even a complete crypto-shredding of the payloads:
+/// [`erase_aggregate`] reaches one aggregate's rows, this reaches one subject's *attributed*
+/// rows wherever they sit. The library does not interpret the key — it is your own
+/// attribution convention (the `erase_aggregate` doc's "the aggregate id itself may be
+/// personal data" applies to the value too, so match the pseudonymous id your events
+/// actually stamp, and treat the argument with the same care).
+///
+/// Only redact rows your subscriptions have already delivered: pass your frozen checkpoint
+/// target first and wait for the checkpoints to pass it (the same discipline
+/// [`erase_aggregate`] needs), then call this — every matching row predates that target and
+/// has been read.
+///
+/// ```no_run
+/// # async fn demo(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+/// // "actor_sub" is the consumer's own metadata key; check the checkpoints first.
+/// let redacted = postgres_es_flow::erase_event_metadata(&pool, "actor_sub", "s-42").await?;
+/// assert!(redacted > 0, "the subject's attribution is gone, the rows remain");
+/// # Ok(()) }
+/// ```
+pub async fn erase_event_metadata<'e, E>(
+    executor: E,
+    key: &str,
+    value: &str,
+) -> Result<u64, FlowError>
+where
+    E: PgExecutor<'e>,
+{
+    let redacted: i64 = sqlx::query_scalar("SELECT flow_erase_event_metadata($1, $2)")
+        .bind(key)
+        .bind(value)
+        .fetch_one(executor)
+        .await
+        .map_err(FlowError::storage)?;
+    Ok(count(redacted))
+}
+
 impl PgFlowStore {
     /// [`erase_aggregate`] on this store's pool, in its own transaction. To make it atomic with
     /// the deletion of the aggregate's events, use the free function with your transaction.
@@ -238,5 +284,11 @@ impl PgFlowStore {
     /// the rest of an erasure, use the free function with your transaction.
     pub async fn erase_instance(&self, instance_id: Uuid) -> Result<InstanceErasure, FlowError> {
         erase_instance(&self.pool, instance_id).await
+    }
+
+    /// [`erase_event_metadata`] on this store's pool, in its own transaction. To make it atomic
+    /// with the rest of an erasure, use the free function with your transaction.
+    pub async fn erase_event_metadata(&self, key: &str, value: &str) -> Result<u64, FlowError> {
+        erase_event_metadata(&self.pool, key, value).await
     }
 }

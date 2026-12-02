@@ -1,7 +1,6 @@
 //! Installing the capture trigger on the postgres-es events table.
 
 use cqrs_es_flow::FlowError;
-use sqlx::PgPool;
 
 /// Options for [`install_capture`].
 ///
@@ -100,11 +99,19 @@ impl CaptureOptions {
 /// the first new event of every existing aggregate. Re-installing (to change options) is always
 /// allowed. Run it after [`migrate`](crate::migrate), in the schema where `flow_log` lives (the
 /// pool's `search_path`).
-pub async fn install_capture(
-    pool: &PgPool,
+///
+/// The executor may be a pool (the statements commit on their own) or your transaction — pass
+/// `&mut *tx` to make the install — in particular the backfill's copies — atomic with the
+/// caller's own statements in that transaction, such as re-erasing flow copies the backfill
+/// must not leave behind.
+pub async fn install_capture<'e, E>(
+    executor: E,
     events_table: &str,
     options: CaptureOptions,
-) -> Result<u64, FlowError> {
+) -> Result<u64, FlowError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let (schema, table) = parse_table_name(events_table)?;
     let args = capture_args(options);
     let copied: Result<i64, sqlx::Error> = sqlx::query_scalar(
@@ -114,7 +121,7 @@ pub async fn install_capture(
     .bind(table)
     .bind(&args)
     .bind(options.backfill)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await;
     match copied {
         Ok(copied) => Ok(u64::try_from(copied).unwrap_or(0)),

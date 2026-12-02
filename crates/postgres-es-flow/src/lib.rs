@@ -67,7 +67,8 @@ mod matcher_start_tests;
 mod tests;
 
 pub use forget::{
-    AggregateErasure, InstanceErasure, erase_aggregate, erase_instance, forget_aggregate,
+    AggregateErasure, InstanceErasure, erase_aggregate, erase_event_metadata, erase_instance,
+    forget_aggregate,
 };
 pub use install::{CaptureOptions, install_capture};
 pub use prune::{PruneOptions, PruneReport, prune, prune_in_transaction};

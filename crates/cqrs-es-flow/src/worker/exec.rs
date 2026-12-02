@@ -11,7 +11,8 @@ use futures::{FutureExt, stream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, debug, info_span, warn};
+// Keep tracing macro paths fully qualified so emitted fields remain easy to audit.
+use tracing::Instrument;
 
 use super::{TickReport, WAITS_SUBSCRIPTION, Worker, metric};
 use crate::deadline::Outcome;
@@ -326,7 +327,7 @@ impl Worker {
                     }
                 }
                 Err(e) => {
-                    warn!(subscription = sub.name, error = %e, "subscription pass failed");
+                    tracing::warn!(subscription = sub.name, error = %e, "subscription pass failed");
                     tokio::select! {
                         () = shutdown.cancelled() => {}
                         () = tokio::time::sleep(poll) => {}
@@ -346,7 +347,7 @@ impl Worker {
                 if let Err(error) = joined {
                     // Every user call in `run_item` is guarded; a panic here is a worker or
                     // store bug. The item's lease expires and a later claim decides.
-                    warn!(%error, "due item task panicked; its lease will expire");
+                    tracing::warn!(%error, "due item task panicked; its lease will expire");
                 }
             }
             let free = permits.available_permits().min(cfg.due_batch.max(1));
@@ -372,7 +373,7 @@ impl Worker {
                             });
                         }
                     }
-                    Err(e) => warn!(error = %e, "claiming due items failed"),
+                    Err(e) => tracing::warn!(error = %e, "claiming due items failed"),
                 }
             }
             if claimed == 0 || free == 0 {
@@ -386,7 +387,7 @@ impl Worker {
         // Let in-flight items finish (they are bounded by `step_timeout`).
         while let Some(joined) = in_flight.join_next().await {
             if let Err(error) = joined {
-                warn!(%error, "due item task panicked while finishing");
+                tracing::warn!(%error, "due item task panicked while finishing");
             }
         }
     }
@@ -397,7 +398,7 @@ impl Worker {
         let batch = cfg.subscription_batch.max(1);
         let mut pass = Pass::Normal;
         let mut handled_total = 0usize;
-        let span = info_span!("flow.subscription_batch", subscription = sub.name);
+        let span = tracing::info_span!("flow.subscription_batch", subscription = sub.name);
         async {
             loop {
                 let Some(mut tx) = store
@@ -567,13 +568,17 @@ impl Worker {
         for (index, event) in events.iter().enumerate() {
             if let Some(handler) = &sub.handler {
                 if filter.is_none_or(|f| f.matches(event)) {
-                    let span = info_span!(
+                    // No `aggregate_id` here on purpose: for several aggregates it is a
+                    // subject-linked identifier (a privacy request's id *is* the subject's
+                    // id), and a log line outlives even the erasure that deletes the same
+                    // id from the flow tables. `tx` + `position` identify the exact log
+                    // row, and `aggregate_type` + `event_type` say what it is.
+                    let span = tracing::info_span!(
                         "flow.react",
                         subscription = sub.name,
                         tx = event.position.tx,
                         position = event.position.position,
                         aggregate_type = %event.aggregate_type,
-                        aggregate_id = %event.aggregate_id,
                         event_type = %event.event_type,
                         correlation_id = tracing::field::Empty,
                     );
@@ -655,9 +660,10 @@ impl Worker {
             Self::note_stale(sub, error);
             return Ok(false);
         }
-        warn!(
+        tracing::warn!(
             subscription = sub.name,
-            error, "subscription parked: ordering violation"
+            error,
+            "subscription parked: ordering violation"
         );
         metrics::counter!(metric::HANDLER_FAILURES, "subscription" => sub.name).increment(1);
         metrics::gauge!(metric::SUBSCRIPTION_PARKED, "subscription" => sub.name).set(1.0);
@@ -691,11 +697,15 @@ impl Worker {
             FailureOutcome::Recorded {
                 attempts, parked, ..
             } => {
-                warn!(
+                // The handler's own error text is deliberately not logged: it is arbitrary
+                // application `Display` output and may carry consumer data. It is stored
+                // verbatim in `flow_checkpoints.last_error` for operator diagnosis — a
+                // database an operator can already query — not in the log/trace sinks,
+                // whose retention this library does not control.
+                tracing::warn!(
                     subscription = sub.name,
                     attempt = attempts,
                     parked,
-                    error,
                     "handler failed"
                 );
                 if parked {
@@ -707,10 +717,12 @@ impl Worker {
         }
     }
 
-    fn note_stale(sub: &Subscription, error: &str) {
-        debug!(
+    fn note_stale(sub: &Subscription, _error: &str) {
+        // The text stays in `flow_checkpoints.last_error`, never in the log sink (see
+        // `fail_subscription`).
+        tracing::debug!(
             subscription = sub.name,
-            error, "failure not recorded: another consumer moved the checkpoint on"
+            "failure not recorded: another consumer moved the checkpoint on"
         );
         metrics::counter!(metric::SUBSCRIPTION_STALE_FAILURES, "subscription" => sub.name)
             .increment(1);
@@ -747,7 +759,7 @@ impl Worker {
             .correlation_id
             .as_deref()
             .or_else(|| wake_event.and_then(|e| e.metadata_str(&cfg.correlation_key)));
-        let span = info_span!(
+        let span = tracing::info_span!(
             "flow.step",
             saga = %meta.workflow,
             step = %meta.step,
@@ -767,7 +779,7 @@ impl Worker {
             }
             let step_record = match self.inner.workflows.get(meta.workflow.as_str()) {
                 None => {
-                    warn!(saga = %meta.workflow, "no workflow registered under this name; retrying later");
+                    tracing::warn!(saga = %meta.workflow, "no workflow registered under this name; retrying later");
                     StepRecord::Retry {
                         error: format!("workflow `{}` is not registered in this worker", meta.workflow),
                         run_at: add(now, UNROUTABLE_RETRY.backoff(claim.attempt)),
@@ -782,7 +794,7 @@ impl Worker {
                         .with_lineage(meta.parent_id, meta.root_id);
                     let policy = workflow.retry();
                     if let Some(error) = claimed_too_often(&policy, claim.attempt, "step") {
-                        warn!(attempt = claim.attempt, "{error}");
+                        tracing::warn!(attempt = claim.attempt, "{error}");
                         StepRecord::Failed { error }
                     } else {
                         // Upcasting the awaited event is user code (the registered
@@ -836,10 +848,10 @@ impl Worker {
                 .finish_step(claim, step_record, self.inner.clock.now())
                 .await
             {
-                Ok(()) => debug!(outcome, "step finished"),
-                Err(FlowError::ClaimLost) => debug!("claim lost before the step result was stored"),
+                Ok(()) => tracing::debug!(outcome, "step finished"),
+                Err(FlowError::ClaimLost) => tracing::debug!("claim lost before the step result was stored"),
                 Err(e) => {
-                    warn!(error = %e, "storing the step result failed; the lease will expire")
+                    tracing::warn!(error = %e, "storing the step result failed; the lease will expire")
                 }
             }
         }
@@ -883,7 +895,7 @@ impl Worker {
 
     async fn run_deadline(&self, claim: Claim, record: DeadlineRecord) {
         let cfg = &self.inner.config;
-        let span = info_span!(
+        let span = tracing::info_span!(
             "flow.deadline",
             kind = %record.key.kind,
             id = %record.id,
@@ -908,7 +920,7 @@ impl Worker {
             let generation = record.generation;
             let delivery = match self.inner.owners.get(record.key.kind.as_str()) {
                 None => {
-                    warn!(kind = %record.key.kind, "no deadline owner registered for this kind; retrying later");
+                    tracing::warn!(kind = %record.key.kind, "no deadline owner registered for this kind; retrying later");
                     DeliveryRecord::Retry {
                         generation,
                         error: format!(
@@ -921,7 +933,7 @@ impl Worker {
                 Some(owner) => {
                     let policy = owner.retry();
                     if let Some(error) = claimed_too_often(&policy, claim.attempt, "delivery") {
-                        warn!(attempt = claim.attempt, "{error}");
+                        tracing::warn!(attempt = claim.attempt, "{error}");
                         return self
                             .finish_delivery(
                                 claim,
@@ -997,12 +1009,12 @@ impl Worker {
             .finish_delivery(claim, delivery, self.inner.clock.now())
             .await
         {
-            Ok(()) => debug!(outcome, "delivery finished"),
+            Ok(()) => tracing::debug!(outcome, "delivery finished"),
             Err(FlowError::ClaimLost) => {
-                debug!("claim lost before the delivery result was stored");
+                tracing::debug!("claim lost before the delivery result was stored");
             }
             Err(e) => {
-                warn!(error = %e, "storing the delivery result failed; the lease will expire")
+                tracing::warn!(error = %e, "storing the delivery result failed; the lease will expire")
             }
         }
     }

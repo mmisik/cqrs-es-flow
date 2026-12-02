@@ -329,8 +329,11 @@ async fn recreating_a_deleted_aggregate_without_forgetting_it_is_refused_with_fl
     .unwrap_err();
     assert_eq!(sqlstate(&err).await.as_deref(), Some("FLW02"), "{err}");
     let db = err.as_database_error().unwrap();
-    assert!(db.message().contains("Note/gone"), "{}", db.message());
-    assert!(db.message().contains("sequence 1"), "{}", db.message());
+    // The message names the aggregate by type and sequence, never by id: the text lands
+    // in logs and `flow_checkpoints.last_error`. `gone` is the
+    // deleted aggregate's id and must not appear.
+    assert!(!db.message().contains("gone"), "{}", db.message());
+    assert!(db.message().contains("Note sequence 1"), "{}", db.message());
     assert!(
         db.message().starts_with("flow_capture_conflict:"),
         "the stable marker is at the start: {}",

@@ -133,6 +133,12 @@ fn decode(row: &PgRow) -> Result<Fetched, FlowError> {
 }
 
 /// Describes why `row` cannot be delivered next, if it cannot.
+///
+/// The message names the offending row by aggregate **type**, sequence and `(tx, position)`
+/// — never by aggregate id: for several aggregate types the id is subject-linked, and this
+/// text is logged (the park warning, the safe-prefix debug) as well as stored in
+/// `flow_checkpoints.last_error`. `(tx, position)` identifies the
+/// exact `flow_log` row on its own.
 fn violation(row: &Fetched) -> Option<String> {
     let ev = &row.event;
     if ev.sequence <= FIRST_SEQUENCE {
@@ -141,24 +147,18 @@ fn violation(row: &Fetched) -> Option<String> {
     let at = ev.position;
     match row.prev {
         None => Some(format!(
-            "{}/{} sequence {} at (tx {}, pos {}) has no predecessor in flow_log \
+            "{} sequence {} at (tx {}, pos {}) has no predecessor in flow_log \
              (capture trigger installed without backfill, rows deleted from flow_log, or the \
              events were restored or replicated with session_replication_role = replica, which \
              skips the capture trigger: restore flow_log together with events, or re-install \
              the capture trigger with backfill on a fresh flow_log)",
-            ev.aggregate_type, ev.aggregate_id, ev.sequence, at.tx, at.position
+            ev.aggregate_type, ev.sequence, at.tx, at.position
         )),
         Some(prev) if prev >= at => Some(format!(
-            "{}/{} sequence {} at (tx {}, pos {}) sorts before its predecessor at (tx {}, pos {}) \
+            "{} sequence {} at (tx {}, pos {}) sorts before its predecessor at (tx {}, pos {}) \
              (a writer acquired its transaction id before reading the aggregate; \
              install the capture trigger with strict_order)",
-            ev.aggregate_type,
-            ev.aggregate_id,
-            ev.sequence,
-            at.tx,
-            at.position,
-            prev.tx,
-            prev.position
+            ev.aggregate_type, ev.sequence, at.tx, at.position, prev.tx, prev.position
         )),
         Some(_) => None,
     }

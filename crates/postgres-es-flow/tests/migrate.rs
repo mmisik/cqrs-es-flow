@@ -216,6 +216,84 @@ async fn migrate_is_idempotent_and_records_one_row_per_migration(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn migrate_upgrades_v1_in_place_without_rewriting_its_checksum(pool: PgPool) {
+    let v1 = &MIGRATIONS[0];
+    sqlx::raw_sql(v1.sql).execute(&pool).await.unwrap();
+    sqlx::query(
+        "CREATE TABLE flow_schema_migrations (
+            version bigint PRIMARY KEY,
+            description text NOT NULL,
+            checksum bytea NOT NULL,
+            applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO flow_schema_migrations (version, description, checksum)
+         VALUES ($1, $2, sha256(convert_to($3, 'UTF8')))",
+    )
+    .bind(v1.version)
+    .bind(v1.description)
+    .bind(v1.sql)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "CREATE TABLE events (
+            aggregate_type text NOT NULL,
+            aggregate_id text NOT NULL,
+            sequence bigint NOT NULL,
+            event_type text NOT NULL,
+            event_version text NOT NULL,
+            payload jsonb NOT NULL,
+            metadata jsonb NOT NULL,
+            PRIMARY KEY (aggregate_type, aggregate_id, sequence)
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO events VALUES ('T', 'a', 1, 'E', '1', '{\"value\":1}', '{}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    migrate(&pool).await.unwrap();
+    assert_eq!(ledger_versions(&pool).await, vec![1, 2, 3]);
+    let v1_checksum: String = sqlx::query_scalar(
+        "SELECT encode(checksum, 'hex') FROM flow_schema_migrations WHERE version=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        v1_checksum, "858cf39f68d364e2a3c83119c97a60efb4f66844bf271b0515b4e7d7528d3531",
+        "the released v1 script checksum remains unchanged"
+    );
+
+    let copied = postgres_es_flow::install_capture(&pool, "events", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(copied, 1, "the v1 database backfills its jsonb event");
+    sqlx::query("INSERT INTO events VALUES ('T', 'a', 2, 'E', '1', '{\"value\":2}', '{}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM flow_log WHERE aggregate_type='T' AND aggregate_id='a'"
+        )
+        .await,
+        2,
+        "the upgraded capture trigger accepts further jsonb events"
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn concurrent_migrate_calls_are_serialized(pool: PgPool) {
     let calls: Vec<_> = (0..6)
         .map(|_| {
@@ -348,11 +426,23 @@ fn the_hidden_sqlx_migrator_matches_the_public_scripts() {
 ///
 /// The hash is over the UTF-8 bytes of the script, the same bytes the ledger's checksum covers
 /// (`sha256(convert_to(sql, 'UTF8'))` in `migrate`).
-const PINNED: &[(i64, &str, &str)] = &[(
-    1,
-    "initial",
-    "858cf39f68d364e2a3c83119c97a60efb4f66844bf271b0515b4e7d7528d3531",
-)];
+const PINNED: &[(i64, &str, &str)] = &[
+    (
+        1,
+        "initial",
+        "858cf39f68d364e2a3c83119c97a60efb4f66844bf271b0515b4e7d7528d3531",
+    ),
+    (
+        2,
+        "jsonb capture columns",
+        "dfd3c8f7afb3bb4e7ee9ffd565e139046e701217276f75fb0f3321b5fa86dc89",
+    ),
+    (
+        3,
+        "event metadata erasure",
+        "7c3db71670af609bc0c190b138574df40dca440e4c313931771856f2a331072b",
+    ),
+];
 
 const FROZEN: &str = "A database stores the checksum it applied, and `migrate` refuses to \
     continue on a mismatch. An intentional pre-production baseline reset must update the pin \

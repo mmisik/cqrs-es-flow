@@ -7,6 +7,27 @@ All notable changes to this project are documented here. The format follows
 The four crates (`cqrs-es-flow`, `cqrs-es-flow-derive`, `cqrs-es-flow-macros`, `postgres-es-flow`) are released together
 and share a version.
 
+## [0.2.2] - 2026-12-02
+
+### Added
+
+* `postgres_es_flow::erase_event_metadata` removes one subject-attribution key from matching
+  `flow_log` metadata in place. The rows and their sequence positions remain, preserving the
+  subscriptions' delivery feed.
+
+### Fixed
+
+* Flow errors and tracing omit aggregate ids and arbitrary handler error text that could carry
+  subject-linked data.
+* `install_capture` accepts a caller-owned transaction, allowing backfill and related cleanup
+  to commit atomically.
+* `install_capture` supports event tables whose payload and metadata columns are `jsonb`.
+
+### Changed
+
+* Migrations 0002 and 0003 add JSONB capture support and event-metadata erasure/error-text
+  updates. Migration 0001 remains byte-identical; databases at 0.2.1 upgrade in place.
+
 ## [Unreleased]
 
 ## [0.2.1] - 2026-12-02

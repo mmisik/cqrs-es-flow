@@ -103,6 +103,18 @@ async fn step_and_react_spans_carry_the_correlation_id() {
             Some("corr-42"),
             "{f:?}"
         );
+        assert!(
+            f.contains_key("aggregate_type"),
+            "the span names what kind of aggregate reacted: {f:?}"
+        );
+        // The aggregate id is subject-linked for several aggregate types (a privacy
+        // request's id is the subject's id), so the runtime never attaches it to a span:
+        // a log line outlives even the erasure that deletes the same id from the flow
+        // tables. `tx` + `position` identify the exact log row instead.
+        assert!(
+            !f.contains_key("aggregate_id"),
+            "flow.react must not carry the aggregate id: {f:?}"
+        );
     }
 }
 
