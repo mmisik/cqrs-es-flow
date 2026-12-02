@@ -46,6 +46,11 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "event metadata erasure",
         sql: include_str!("../migrations/0003_event_metadata_erasure.sql"),
     },
+    Migration {
+        version: 4,
+        description: "flow log tombstone",
+        sql: include_str!("../migrations/0004_flow_log_tombstone.sql"),
+    },
 ];
 
 /// The transaction-level advisory lock key that serializes [`migrate`] across processes

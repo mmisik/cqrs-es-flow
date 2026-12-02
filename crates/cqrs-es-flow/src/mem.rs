@@ -197,6 +197,7 @@ impl MemState {
                 payload: e.payload,
                 metadata: e.metadata,
                 occurred_at: at,
+                erased: false,
             });
         }
     }

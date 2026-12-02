@@ -79,6 +79,7 @@ pub fn log_event<A: Aggregate>(
         payload: serde_json::to_value(event).unwrap_or(serde_json::Value::Null),
         metadata: serde_json::json!({}),
         occurred_at,
+        erased: false,
     }
 }
 

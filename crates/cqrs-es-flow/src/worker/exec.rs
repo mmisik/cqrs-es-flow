@@ -566,6 +566,17 @@ impl Worker {
         let started = tokio::time::Instant::now();
         let mut handled = 0;
         for (index, event) in events.iter().enumerate() {
+            if event.erased {
+                // Tombstoned log rows keep their sequence slot for the ordering guard, but
+                // have scrubbed payload/metadata and must not be delivered or decoded.
+                if index + 1 < events.len() && started.elapsed() >= cfg.batch_budget {
+                    return Ok(Handled {
+                        handled,
+                        consumed: index + 1,
+                    });
+                }
+                continue;
+            }
             if let Some(handler) = &sub.handler {
                 if filter.is_none_or(|f| f.matches(event)) {
                     // No `aggregate_id` here on purpose: for several aggregates it is a

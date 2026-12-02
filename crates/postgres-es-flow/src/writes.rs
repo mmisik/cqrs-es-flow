@@ -176,6 +176,9 @@ pub(crate) async fn wake_waits(
     event: &LogEvent,
     now: DateTime<Utc>,
 ) -> Result<u64, FlowError> {
+    if event.erased {
+        return Ok(0);
+    }
     let wake = serde_json::to_value(Wake::Event(event.clone()))?;
     let woken = wake_matching(conn, event, &wake, now).await?;
     Ok(woken)

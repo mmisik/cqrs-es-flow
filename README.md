@@ -166,9 +166,9 @@ CI runs 13 through 17.
   while it processes a batch.
 
 * **Retention and backups.** `flow_log` keeps a second copy of event payloads and metadata,
-  including any personal data. The Postgres backend provides per-aggregate event erasure and
-  pruning for aged command IDs and finished workflow instances. Plan for capture and log
-  ordering when restoring a database. See
+  including any personal data. The Postgres backend provides per-aggregate erasure, in-place
+  log tombstones, and pruning for aged command IDs and finished workflow instances. Plan for
+  capture and log ordering when restoring a database. See
   [Retention and erasure](crates/postgres-es-flow/README.md#retention-and-erasure) and
   [Backups and restores](crates/postgres-es-flow/README.md#backups-and-restores).
 

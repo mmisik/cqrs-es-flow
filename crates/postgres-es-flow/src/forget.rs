@@ -259,6 +259,32 @@ where
     Ok(count(redacted))
 }
 
+/// Tombstones an aggregate's `flow_log` rows in place (`payload` and `metadata` cleared to `{}`,
+/// `erased = true`) up to `through_sequence` (or all rows if `None`), returning how many rows
+/// were scrubbed. Calls `flow_tombstone_aggregate`.
+///
+/// Unlike [`erase_aggregate`], the sequence rows and `flow_commands` ledger stay in place. Use
+/// this when the stream's sequence rows must remain so later log entries do not encounter a gap.
+/// This scrubs only `flow_log`; it does not erase the canonical events or other flow-table copies.
+pub async fn tombstone_aggregate<'e, E>(
+    executor: E,
+    aggregate_type: &str,
+    aggregate_id: &str,
+    through_sequence: Option<i64>,
+) -> Result<u64, FlowError>
+where
+    E: PgExecutor<'e>,
+{
+    let tombstoned: i64 = sqlx::query_scalar("SELECT flow_tombstone_aggregate($1, $2, $3)")
+        .bind(aggregate_type)
+        .bind(aggregate_id)
+        .bind(through_sequence)
+        .fetch_one(executor)
+        .await
+        .map_err(FlowError::storage)?;
+    Ok(count(tombstoned))
+}
+
 impl PgFlowStore {
     /// [`erase_aggregate`] on this store's pool, in its own transaction. To make it atomic with
     /// the deletion of the aggregate's events, use the free function with your transaction.
@@ -290,5 +316,16 @@ impl PgFlowStore {
     /// with the rest of an erasure, use the free function with your transaction.
     pub async fn erase_event_metadata(&self, key: &str, value: &str) -> Result<u64, FlowError> {
         erase_event_metadata(&self.pool, key, value).await
+    }
+
+    /// [`tombstone_aggregate`] on this store's pool, in its own transaction. To make it atomic
+    /// with a related event write, use the free function with your transaction.
+    pub async fn tombstone_aggregate(
+        &self,
+        aggregate_type: &str,
+        aggregate_id: &str,
+        through_sequence: Option<i64>,
+    ) -> Result<u64, FlowError> {
+        tombstone_aggregate(&self.pool, aggregate_type, aggregate_id, through_sequence).await
     }
 }

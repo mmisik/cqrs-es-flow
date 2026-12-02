@@ -20,7 +20,7 @@ pub struct RetryPolicy {
 }
 
 impl Default for RetryPolicy {
-    /// 10 attempts, 5 s base, 1 h cap, ±20 % jitter (today's eshop-core runner values).
+    /// 10 attempts, 5 s base, 1 h cap, ±20 % jitter.
     fn default() -> Self {
         Self {
             max_attempts: 10,

@@ -40,6 +40,7 @@ SELECT b.position,
        b.payload,
        b.metadata,
        b.occurred_at,
+       b.erased,
        p.tx::text   AS prev_tx,
        p.position   AS prev_position
   FROM (SELECT l.*
@@ -109,6 +110,7 @@ fn decode(row: &PgRow) -> Result<Fetched, FlowError> {
         _ => None,
     };
     let occurred_at: DateTime<Utc> = row.try_get("occurred_at").map_err(FlowError::storage)?;
+    let erased: bool = row.try_get("erased").map_err(FlowError::storage)?;
     Ok(Fetched {
         event: LogEvent::new(
             position(&tx, pos)?,
@@ -127,7 +129,8 @@ fn decode(row: &PgRow) -> Result<Fetched, FlowError> {
             row.try_get::<String, _>("event_version")
                 .map_err(FlowError::storage)?,
         )
-        .with_metadata(row.try_get("metadata").map_err(FlowError::storage)?),
+        .with_metadata(row.try_get("metadata").map_err(FlowError::storage)?)
+        .with_erased(erased),
         prev,
     })
 }

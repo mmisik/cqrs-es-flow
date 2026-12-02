@@ -654,3 +654,54 @@ async fn erase_event_metadata_removes_the_attributed_copies_only(pool: PgPool) {
         "an unknown key deletes nothing"
     );
 }
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn tombstone_aggregate_scrubs_in_place_without_parking_subsequent_events(pool: PgPool) {
+    setup(&pool).await;
+    let cqrs = postgres_cqrs::<Note>(pool.clone(), vec![], ());
+    let rt = worker(&pool);
+
+    cqrs.execute("note-tomb-1", Write("secret-1".into()))
+        .await
+        .unwrap();
+    cqrs.execute("note-tomb-1", Write("secret-2".into()))
+        .await
+        .unwrap();
+
+    // Scrub sequences 1..=2 in place (e.g. an active aggregate whose events table rows remain).
+    let mut tx = pool.begin().await.unwrap();
+    let scrubbed = postgres_es_flow::tombstone_aggregate(&mut *tx, "Note", "note-tomb-1", None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(scrubbed, 2);
+
+    // Tombstoned rows hold empty payload/metadata and erased = true, keeping their sequence slots.
+    let remaining: Vec<(i64, bool, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+        "SELECT sequence, erased, payload, metadata FROM flow_log \
+         WHERE aggregate_type = 'Note' AND aggregate_id = 'note-tomb-1' \
+         ORDER BY sequence",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining.len(), 2);
+    for (idx, (seq, erased, payload, metadata)) in remaining.iter().enumerate() {
+        assert_eq!(*seq, (idx + 1) as i64);
+        assert!(*erased);
+        assert_eq!(*payload, serde_json::json!({}));
+        assert_eq!(*metadata, serde_json::json!({}));
+    }
+
+    // A later event (sequence 3) lands on the same stream and is delivered without parking.
+    cqrs.execute("note-tomb-1", Write("after-tombstone".into()))
+        .await
+        .unwrap();
+    pump_to(&rt, &pool, 1).await;
+    let info = rt.store().subscription("sink").await.unwrap().unwrap();
+    assert!(
+        !info.parked,
+        "tombstoned rows keep the sequence chain intact"
+    );
+    assert_eq!(sink_count(&pool, "sink").await, 1);
+}

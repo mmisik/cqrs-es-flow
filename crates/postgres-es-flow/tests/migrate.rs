@@ -262,7 +262,7 @@ async fn migrate_upgrades_v1_in_place_without_rewriting_its_checksum(pool: PgPoo
         .unwrap();
 
     migrate(&pool).await.unwrap();
-    assert_eq!(ledger_versions(&pool).await, vec![1, 2, 3]);
+    assert_eq!(ledger_versions(&pool).await, vec![1, 2, 3, 4]);
     let v1_checksum: String = sqlx::query_scalar(
         "SELECT encode(checksum, 'hex') FROM flow_schema_migrations WHERE version=1",
     )
@@ -441,6 +441,11 @@ const PINNED: &[(i64, &str, &str)] = &[
         3,
         "event metadata erasure",
         "7c3db71670af609bc0c190b138574df40dca440e4c313931771856f2a331072b",
+    ),
+    (
+        4,
+        "flow log tombstone",
+        "7f13a656b48e9b44e3b7af63225838b028225f28ec0f4adb88292c00d9fbe465",
     ),
 ];
 

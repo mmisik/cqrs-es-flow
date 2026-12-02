@@ -7,6 +7,18 @@ All notable changes to this project are documented here. The format follows
 The four crates (`cqrs-es-flow`, `cqrs-es-flow-derive`, `cqrs-es-flow-macros`, `postgres-es-flow`) are released together
 and share a version.
 
+## [Unreleased]
+
+## [0.2.3] - 2026-12-03
+
+### Added
+
+* `postgres_es_flow::tombstone_aggregate` and `PgFlowStore::tombstone_aggregate` scrub an
+  aggregate's `flow_log` payloads and metadata while keeping its sequence rows. Migration 0004
+  adds the tombstone flag and function; migrations 0001–0003 remain unchanged.
+* `LogEvent::erased` lets subscription workers advance over tombstoned rows without decoding or
+  delivering them. Its constructors default to `false`; direct struct literals must set it.
+
 ## [0.2.2] - 2026-12-02
 
 ### Added
@@ -27,8 +39,6 @@ and share a version.
 
 * Migrations 0002 and 0003 add JSONB capture support and event-metadata erasure/error-text
   updates. Migration 0001 remains byte-identical; databases at 0.2.1 upgrade in place.
-
-## [Unreleased]
 
 ## [0.2.1] - 2026-12-02
 

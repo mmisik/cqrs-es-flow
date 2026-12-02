@@ -58,6 +58,9 @@ pub struct LogEvent {
     pub metadata: serde_json::Value,
     /// When the event was written.
     pub occurred_at: DateTime<Utc>,
+    /// Whether this log row was tombstoned in place (`payload`/`metadata` scrubbed, sequence kept).
+    #[serde(default)]
+    pub erased: bool,
 }
 
 impl LogEvent {
@@ -83,6 +86,7 @@ impl LogEvent {
             payload,
             metadata: serde_json::json!({}),
             occurred_at,
+            erased: false,
         }
     }
 
@@ -95,6 +99,12 @@ impl LogEvent {
     /// Sets [`metadata`](Self::metadata).
     pub fn with_metadata(mut self, metadata: serde_json::Value) -> Self {
         self.metadata = metadata;
+        self
+    }
+
+    /// Sets [`erased`](Self::erased).
+    pub fn with_erased(mut self, erased: bool) -> Self {
+        self.erased = erased;
         self
     }
 
@@ -219,6 +229,7 @@ mod tests {
             payload: serde_json::json!({}),
             metadata: serde_json::json!({}),
             occurred_at: DateTime::<Utc>::UNIX_EPOCH,
+            erased: false,
         }
     }
 
