@@ -243,6 +243,11 @@ async fn a_pruned_command_id_can_be_accepted_again(pool: PgPool) {
 #[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
 async fn pruning_finished_instances_never_touches_a_live_wait(pool: PgPool) {
     setup(&pool).await;
+    let rt = worker(&pool);
+    // Real wait arming initializes the matcher checkpoint. This fixture inserts the
+    // wait directly, so start the matcher before its awaited event enters the log.
+    rt.run_once().await.unwrap();
+
     let waiting = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO flow_sagas (id, saga, step, state, initial_step, initial_state, status,
@@ -295,7 +300,6 @@ async fn pruning_finished_instances_never_touches_a_live_wait(pool: PgPool) {
 
     // The live matcher still wakes the waiting instance: append its awaited event and run.
     append(&pool, "Note", "n-live", 1, None).await.unwrap();
-    let rt = worker(&pool);
     // The sink's delivery does not imply the matcher ran; poll the wake itself.
     eventually(
         "the matcher wakes the instance after the prune",
