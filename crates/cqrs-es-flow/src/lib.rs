@@ -88,7 +88,7 @@ pub use query::{
 };
 pub use retry::RetryPolicy;
 pub use tx::FlowTx;
-pub use worker::{Worker, WorkerConfig};
+pub use worker::{TickLoop, TickOutcome, Worker, WorkerConfig};
 pub use workflow::{
     AwaitSpec, Awaiting, Awaits, Next, Sleeps, Start, State, StepCtx, Ticked, Wake, Workflow,
     WorkflowStarter, WorkflowState,

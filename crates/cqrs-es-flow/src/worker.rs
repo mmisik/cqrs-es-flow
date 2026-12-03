@@ -360,6 +360,38 @@ impl<O: DeadlineOwner> DynOwner for OwnerHandle<O> {
     }
 }
 
+/// A live loop owned by [`Worker::run`]. Subscription names are registered names,
+/// including [`WAITS_SUBSCRIPTION`] for the built-in wait matcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TickLoop {
+    /// A named subscription loop.
+    Subscription(&'static str),
+    /// The shared due-queue loop.
+    DueQueue,
+}
+
+/// The result of one live worker loop pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TickOutcome {
+    /// A subscription advanced or the due queue claimed at least one item.
+    Progress,
+    /// A subscription or due queue found no work.
+    Idle,
+    /// The subscription is parked, is in retry backoff, or could not acquire its
+    /// checkpoint lock. This can occur while the loop is healthy.
+    Blocked,
+    /// This subscription pass recorded a handler, filter, wait-matcher, or event
+    /// ordering failure and may have parked the subscription. Later passes during
+    /// parking or retry backoff report [`Self::Blocked`].
+    Failed,
+    /// The pass returned a store or other processing error.
+    Error,
+    /// All due-queue slots were occupied; no store claim was attempted.
+    Saturated,
+}
+
 /// Builds a [`Worker`].
 pub struct WorkerBuilder {
     store: Arc<dyn FlowStore>,
@@ -370,6 +402,7 @@ pub struct WorkerBuilder {
     owners: HashMap<&'static str, Arc<dyn DynOwner>>,
     config: WorkerConfig,
     errors: Vec<String>,
+    on_tick: Option<Box<dyn Fn(TickLoop, TickOutcome) + Send + Sync>>,
 }
 
 impl WorkerBuilder {
@@ -388,6 +421,28 @@ impl WorkerBuilder {
     /// Tuning.
     pub fn config(mut self, config: WorkerConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Observes completed passes of the live loops started by [`Worker::run`].
+    ///
+    /// Called synchronously on the loop task after each subscription batch or due-queue
+    /// claim, including full and empty batches. A saturated due queue emits
+    /// [`TickOutcome::Saturated`] without attempting a claim. Due-queue progress reports
+    /// that items were claimed. Those items run independently and may still be in flight.
+    /// Callers choose a health policy based on the loop and its outcome. No tick is emitted
+    /// while a store operation or subscription handler awaits, or after cancellation is
+    /// observed.
+    ///
+    /// The callback must be inexpensive and non-blocking. It may run concurrently on
+    /// different loop tasks. A panic cancels the worker. [`Worker::run`] drains in-flight
+    /// due items before returning the error. [`Worker::run_once`]
+    /// does not invoke this hook. Calling `on_tick` again replaces the previous callback.
+    pub fn on_tick(
+        mut self,
+        callback: impl Fn(TickLoop, TickOutcome) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_tick = Some(Box::new(callback));
         self
     }
 
@@ -472,6 +527,7 @@ impl WorkerBuilder {
                 workflows: self.workflows,
                 owners: self.owners,
                 config: self.config,
+                on_tick: self.on_tick,
                 due_notify: tokio::sync::Notify::new(),
             }),
         })
@@ -494,6 +550,7 @@ struct Inner {
     workflows: HashMap<&'static str, Arc<dyn DynWorkflow>>,
     owners: HashMap<&'static str, Arc<dyn DynOwner>>,
     config: WorkerConfig,
+    on_tick: Option<Box<dyn Fn(TickLoop, TickOutcome) + Send + Sync>>,
     /// Wakes the due-queue loop of `run` early (new workflows, finished items).
     due_notify: tokio::sync::Notify,
 }
@@ -540,6 +597,7 @@ impl Worker {
             owners: HashMap::new(),
             config: WorkerConfig::default(),
             errors: Vec::new(),
+            on_tick: None,
         }
     }
 

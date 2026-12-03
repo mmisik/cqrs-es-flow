@@ -9,6 +9,11 @@ and share a version.
 
 ## [Unreleased]
 
+### Added
+
+* `WorkerBuilder::on_tick` observes completed live subscription and due-queue loop passes,
+  with loop identity and outcomes for progress, idle, blocking, failures, and saturation.
+
 ## [0.2.3] - 2026-12-03
 
 ### Added

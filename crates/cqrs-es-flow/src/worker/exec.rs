@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 // Keep tracing macro paths fully qualified so emitted fields remain easy to audit.
 use tracing::Instrument;
 
-use super::{TickReport, WAITS_SUBSCRIPTION, Worker, metric};
+use super::{TickLoop, TickOutcome, TickReport, WAITS_SUBSCRIPTION, Worker, metric};
 use crate::deadline::Outcome;
 use crate::error::{DeliveryError, FlowError, StepError};
 use crate::event_handler::DynEventHandler;
@@ -305,7 +305,22 @@ impl Worker {
     async fn subscription_loop(&self, sub: Subscription, shutdown: CancellationToken) {
         let poll = self.inner.config.poll_interval;
         while !shutdown.is_cancelled() {
-            match self.process_batch(&sub).await {
+            let result = self.process_batch(&sub).await;
+            if !shutdown.is_cancelled()
+                && let Some(callback) = &self.inner.on_tick
+            {
+                let outcome = match &result {
+                    Ok(outcome) => match outcome.kind {
+                        BatchKind::Progress { .. } => TickOutcome::Progress,
+                        BatchKind::Idle => TickOutcome::Idle,
+                        BatchKind::Blocked => TickOutcome::Blocked,
+                        BatchKind::Failed { .. } => TickOutcome::Failed,
+                    },
+                    Err(_) => TickOutcome::Error,
+                };
+                callback(TickLoop::Subscription(sub.name), outcome);
+            }
+            match result {
                 Ok(outcome) => {
                     if outcome.handled > 0 {
                         self.inner.due_notify.notify_one();
@@ -342,6 +357,7 @@ impl Worker {
         let slots = cfg.concurrency.max(1);
         let permits = Arc::new(Semaphore::new(slots));
         let mut in_flight: JoinSet<()> = JoinSet::new();
+        let mut tick_panic = None;
         while !shutdown.is_cancelled() {
             while let Some(joined) = in_flight.try_join_next() {
                 if let Err(error) = joined {
@@ -352,6 +368,7 @@ impl Worker {
             }
             let free = permits.available_permits().min(cfg.due_batch.max(1));
             let mut claimed = 0;
+            let outcome;
             if free > 0 {
                 match self
                     .inner
@@ -361,6 +378,11 @@ impl Worker {
                 {
                     Ok(items) => {
                         claimed = items.len();
+                        outcome = if claimed == 0 {
+                            TickOutcome::Idle
+                        } else {
+                            TickOutcome::Progress
+                        };
                         for item in items {
                             let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
                                 break;
@@ -373,10 +395,28 @@ impl Worker {
                             });
                         }
                     }
-                    Err(e) => tracing::warn!(error = %e, "claiming due items failed"),
+                    Err(e) => {
+                        outcome = TickOutcome::Error;
+                        tracing::warn!(error = %e, "claiming due items failed");
+                    }
                 }
+            } else {
+                outcome = TickOutcome::Saturated;
             }
-            if claimed == 0 || free == 0 {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            if let Some(callback) = &self.inner.on_tick
+                && let Err(panic) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    callback(TickLoop::DueQueue, outcome);
+                }))
+            {
+                // Keep the JoinSet alive while the already claimed items finish.
+                tick_panic = Some(panic);
+                shutdown.cancel();
+                break;
+            }
+            if claimed == 0 || permits.available_permits() == 0 {
                 tokio::select! {
                     () = shutdown.cancelled() => {}
                     () = self.inner.due_notify.notified() => {}
@@ -389,6 +429,9 @@ impl Worker {
             if let Err(error) = joined {
                 tracing::warn!(%error, "due item task panicked while finishing");
             }
+        }
+        if let Some(panic) = tick_panic {
+            std::panic::resume_unwind(panic);
         }
     }
 

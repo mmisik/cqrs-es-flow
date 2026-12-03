@@ -16,10 +16,13 @@ use cqrs_es_flow::store::{
     OperationOutcome, OperatorAction, StepRecord, SubscriptionFailure, SubscriptionInfo,
     SubscriptionTx, WorkflowRecord,
 };
+use cqrs_es_flow::{TickLoop, TickOutcome};
 use futures::future::BoxFuture;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+type Hook = Box<dyn FnOnce() -> BoxFuture<'static, Result<(), FlowError>> + Send>;
 
 /// Delegates to a store; runs a hook once, right before the first failure is recorded. That is
 /// the window in which the worker holds no checkpoint lock.
@@ -57,7 +60,7 @@ impl FlowStore for Interposed {
         let hook = self.before_failure.lock().unwrap().take();
         Box::pin(async move {
             if let Some(hook) = hook {
-                hook().await;
+                hook().await?;
             }
             self.inner
                 .record_subscription_failure(name, at, failure)
@@ -148,6 +151,7 @@ async fn a_stale_failure_does_not_delay_a_subscription_that_moved_on() {
     let hook: Hook = Box::new(move || {
         Box::pin(async move {
             worker2.run_once().await.unwrap();
+            Ok(())
         })
     });
     let worker1 = Worker::builder(Interposed::new(w.store.clone(), hook))
@@ -183,6 +187,7 @@ async fn a_stale_pending_failure_after_a_partial_commit_is_dropped() {
     let hook: Hook = Box::new(move || {
         Box::pin(async move {
             worker2.run_once().await.unwrap();
+            Ok(())
         })
     });
     let worker1 = Worker::builder(Interposed::new(w.store.clone(), hook))
@@ -205,6 +210,48 @@ async fn a_stale_pending_failure_after_a_partial_commit_is_dropped() {
         (info.attempts, info.parked, info.retry_at),
         (0, false, None)
     );
+}
+
+#[tokio::test]
+async fn live_subscription_reports_error_when_failure_recording_fails() {
+    let w = World::new();
+    w.place("one").await;
+    let store = Interposed::new(
+        w.store.clone(),
+        Box::new(|| {
+            Box::pin(async {
+                Err(FlowError::storage(std::io::Error::other(
+                    "failure record unavailable",
+                )))
+            })
+        }),
+    );
+    let (observed, tick) = oneshot::channel();
+    let observed = Mutex::new(Some(observed));
+    let worker = Worker::builder(store)
+        .event_handler(SpawnThenFail)
+        .on_tick(move |which, outcome| {
+            if which == TickLoop::Subscription("spawn_then_fail")
+                && let Some(observed) = observed.lock().unwrap().take()
+            {
+                let _ = observed.send(outcome);
+            }
+        })
+        .build()
+        .unwrap();
+
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move { worker.run(shutdown).await }
+    });
+    let outcome = tokio::time::timeout(Duration::from_secs(3), tick)
+        .await
+        .unwrap()
+        .unwrap();
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!(outcome, TickOutcome::Error);
 }
 
 // ---- backend-specific: a held checkpoint ------------------------------------------------------
