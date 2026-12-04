@@ -101,8 +101,8 @@ processing from the beginning of the captured log. See the
 | [`postgres-es-flow`](crates/postgres-es-flow) | Postgres backend: capture trigger, gap-safe log reader, `PgFlowStore`, `PgTx` |
 | [`examples/checkout`](examples/checkout) | The end-to-end example (not published) |
 
-For implementation details, see the [architecture guide](docs/architecture.md) and
-[runtime notes](docs/notes/runtime.md). The core crate also covers
+For implementation details, see the [architecture guide](docs/architecture.md).
+The core crate also covers
 [read-your-writes queries](crates/cqrs-es-flow/README.md#reading-your-writes).
 
 ## Feature flags

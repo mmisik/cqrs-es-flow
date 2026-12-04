@@ -26,9 +26,6 @@ CLAUDE.local.md
 # Public documentation linked from the README
 /docs/**
 !/docs/architecture.md
-!/docs/notes/
-!/docs/notes/runtime.md
-!/docs/notes/log-gate-findings.md
 
 # Local copy of the PostgreSQL log prototype
 /spike/log-gate/

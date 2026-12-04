@@ -338,10 +338,8 @@ fresh `flow.write_id` (`Sent::write_id`), so another command on the same aggrega
 later, does not move it. A wait that cannot succeed (timeout, a parked or missing subscription) is
 an error and the handler is not called; a caller that prefers a stale answer calls `ask`. A token
 is never resolved from a log that missed the write: on Postgres the lookup checks the events table
-that holds it and fails instead of answering "nothing to wait for". The guarantee and its preconditions
-(read from the primary; synchronous writes; a complete source list) are in
-[`docs/notes/runtime.md`](https://github.com/OWNER/cqrs-es-flow/blob/main/docs/notes/runtime.md),
-"Read-your-writes".
+that holds it and fails instead of answering "nothing to wait for". The guarantee requires
+reads from the primary, synchronous writes, and a complete source list.
 
 ```rust
 use std::sync::Arc;

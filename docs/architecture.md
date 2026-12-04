@@ -1,7 +1,6 @@
 # Architecture
 
-This is the design as released in 0.1. The [runtime notes](notes/runtime.md) describe the detailed
-semantics backends must match. For usage, start with the [README](../README.md) and the
+This is the design as released in 0.1. For usage, start with the [README](../README.md) and the
 [checkout example](../examples/checkout).
 
 ## The gap
@@ -144,8 +143,7 @@ would get wrong. The wait row copies the boundary (`flow_waits.after_snapshot`),
 catch-up scan at arm time and the live matcher use it. The boundary is kept across retries, lease
 recovery and operator retry of the same transition, and cleared when the transition completes. The
 consequence: **an await sees events committed after the first claim of the step that armed it**, not
-events from before it. (In memory the boundary is the log position.) The exact rules are in
-[the runtime notes](notes/runtime.md).
+events from before it. (In memory the boundary is the log position.)
 
 ## Deadlines
 

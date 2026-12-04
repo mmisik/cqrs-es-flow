@@ -648,9 +648,6 @@ ledger, so `migrate` would try to apply them again.
 | `src/subscription.rs` | `PgTx`, `begin`, `wait_for_log`, failure bookkeeping |
 | `src/queue.rs`, `src/writes.rs`, `src/control.rs` | the due queue, transactional writes, operator actions |
 
-The measurements behind these choices are in
-[the log-gate spike findings](https://github.com/mmisik/cqrs-es-flow/blob/main/docs/notes/log-gate-findings.md).
-
 ## License
 
 Licensed under either of Apache License, Version 2.0 or
