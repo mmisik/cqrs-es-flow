@@ -228,7 +228,7 @@ async fn notify_is_opt_in(pool: PgPool) {
 
 /// Services storing their event payload/metadata as `jsonb`
 /// plan the backfill and the trigger's `flow_json_to_jsonb(NEW.…)` calls against the `jsonb`
-/// overload from migration 0002. Function resolution is static, so without it `install_capture`
+/// overload in the baseline. Function resolution is static, so without it `install_capture`
 /// fails before any row is copied — the overload is what makes such tables installable.
 #[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
 async fn captures_jsonb_event_tables(pool: PgPool) {

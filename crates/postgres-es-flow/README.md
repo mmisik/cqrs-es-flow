@@ -134,7 +134,7 @@ For an events table you manage without the installer, add its `schema.table` nam
 
 With `dedupe_commands` on (`CaptureOptions`, the default) the capture trigger also records
 `(aggregate_type, aggregate_id, command_id)` of every inserted event whose metadata carries
-`flow.command_id` in `flow_commands` (migration `0003`). If another transaction already recorded
+`flow.command_id` in `flow_commands`. If another transaction already recorded
 the triple, the trigger raises **SQLSTATE `FLW01`** with a message starting
 `flow_duplicate_command:`; the whole commit rolls back, so the redelivered command has no
 effect. The code is deliberately not `23505`, which postgres-es turns into a retryable
@@ -405,8 +405,7 @@ payloads and metadata in place, marks the rows erased, and keeps their positions
 can advance without decoding or delivering those events. `through_sequence: None` covers the
 whole stream. This changes only `flow_log`; aggregate identifiers, event types, and sequence
 positions remain, and waits, command IDs, workflow instances, deadlines, and projections are not
-removed. Use the full erasure APIs above when those copies must be handled too. Migration 0004
-adds the tombstone column and SQL function; migrations 0001–0003 stay unchanged.
+removed. Use the full erasure APIs above when those copies must be handled too.
 
 ### Erasing workflow instances (erase vs anonymise)
 
@@ -642,8 +641,7 @@ ledger, so `migrate` would try to apply them again.
 | File | |
 |---|---|
 | `src/schema.rs` | `migrate`, `MIGRATIONS`, the `flow_schema_migrations` ledger |
-| `migrations/0001_initial.sql` | Core Flow schema, including capture, workflow diagnostics, erasure, retention, and restore helpers |
-| `migrations/0004_flow_log_tombstone.sql` | Adds in-place `flow_log` tombstones |
+| `migrations/0001_initial.sql` | Complete Flow schema, including capture, workflow diagnostics, erasure, tombstones, retention, and restore helpers |
 | `src/install.rs`, `src/forget.rs`, `src/prune.rs`, `src/restore.rs` | `install_capture`, `erase_aggregate` / `forget_aggregate` / `erase_instance` / `tombstone_aggregate`, `prune`, `rebase_after_logical_restore`, `committed_head` |
 | `src/view.rs` | `PgViewHandler` |
 | `src/log.rs` | gap-safe batch read with the ordering guard, peek |

@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS flow_log
     payload        jsonb       NOT NULL,
     metadata       jsonb       NOT NULL,
     occurred_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
+    -- Tombstoned rows keep their sequence and position but are skipped by subscriptions.
+    erased         boolean     NOT NULL DEFAULT false,
     UNIQUE (aggregate_type, aggregate_id, sequence)
 );
 
@@ -150,6 +152,17 @@ BEGIN
             RETURN (v_out || substr(v_text, v_head))::jsonb;
     END;
 END
+$$;
+
+-- jsonb has already rejected escapes it cannot represent, so capture copies it verbatim.
+CREATE OR REPLACE FUNCTION flow_json_to_jsonb(p_json jsonb) RETURNS jsonb
+    LANGUAGE plpgsql
+    SET search_path FROM CURRENT
+AS
+$$
+BEGIN
+    RETURN p_json;
+END;
 $$;
 
 -- Statement trigger body for TRUNCATE of an events table (installed by flow_install_capture):
@@ -369,9 +382,12 @@ BEGIN
                 IF NOT FOUND OR v_prev_tx <> v_tx THEN
                     RAISE EXCEPTION USING
                         ERRCODE = 'FLW01',
+                        -- No aggregate id in the message: it is subject-linked for several
+                        -- aggregate types, and this text lands in logs and
+                        -- flow_checkpoints.last_error. The command id and the type say which.
                         MESSAGE = format(
-                            'flow_duplicate_command: command %s was already committed for %s/%s',
-                            v_command, NEW.aggregate_type, NEW.aggregate_id),
+                            'flow_duplicate_command: command %s was already committed for %s',
+                            v_command, NEW.aggregate_type),
                         HINT = 'A redelivery of a command that already took effect; the commit was refused and wrote nothing.';
                 END IF;
             END IF;
@@ -389,8 +405,8 @@ BEGIN
             RAISE EXCEPTION USING
                 ERRCODE = 'serialization_failure',
                 MESSAGE = format(
-                    'flow_log: %s/%s sequence %s written by xid %s but its predecessor by later xid %s; retry the transaction',
-                    NEW.aggregate_type, NEW.aggregate_id, NEW.sequence, v_tx, v_prev_tx),
+                    'flow_log: %s sequence %s written by xid %s but its predecessor by later xid %s; retry the transaction',
+                    NEW.aggregate_type, NEW.sequence, v_tx, v_prev_tx),
                 HINT = 'The transaction acquired its xid before reading the aggregate; retrying gets a fresh xid.';
         END IF;
     END IF;
@@ -402,14 +418,16 @@ BEGIN
     GET DIAGNOSTICS v_rows = ROW_COUNT;
     IF v_rows = 0 THEN
         -- The events table accepted a row whose key flow_log already holds: the aggregate's events
-        -- were deleted without flow_forget_aggregate. Not 23505 (see the FLW01 note in 0001):
+        -- were deleted without flow_forget_aggregate. Not 23505 (see the FLW01 note above):
         -- postgres-es turns 23505 into a retryable AggregateConflict and the caller would retry
         -- forever. The stable marker lets cqrs_es_flow::is_capture_conflict recognise it.
         RAISE EXCEPTION USING
             ERRCODE = 'FLW02',
+            -- No aggregate id in the message (subject-linked; lands in logs and
+            -- flow_checkpoints.last_error): the type and the sequence say which row.
             MESSAGE = format(
-                'flow_capture_conflict: %s/%s sequence %s is already in flow_log; the aggregate''s events were deleted without forgetting it',
-                NEW.aggregate_type, NEW.aggregate_id, NEW.sequence),
+                'flow_capture_conflict: %s sequence %s is already in flow_log; the aggregate''s events were deleted without forgetting it',
+                NEW.aggregate_type, NEW.sequence),
             HINT = 'Erase the stale flow_log copy with flow_forget_aggregate(aggregate_type, aggregate_id) - never by hand - and retry the write.';
     END IF;
 
@@ -482,8 +500,10 @@ BEGIN
         IF v_seq > coalesce(p_log_sequence, 0) THEN
             RAISE EXCEPTION USING
                 ERRCODE = 'FLW04',
-                MESSAGE = format('flow_log is missing events of %s/%s: %s has sequence %s, flow_log %s; capture is disabled or missing on %s',
-                                 p_aggregate_type, p_aggregate_id, v_rel, v_seq,
+                -- No aggregate id in the message (subject-linked; lands in logs and
+                -- flow_checkpoints.last_error): the type and the sequences say which.
+                MESSAGE = format('flow_log is missing events of %s: %s has sequence %s, flow_log %s; capture is disabled or missing on %s',
+                                 p_aggregate_type, v_rel, v_seq,
                                  coalesce(p_log_sequence::text, 'none'), v_rel),
                 HINT = 'Enable the trigger flow_log_capture on that table (install_capture), then backfill the missing events.';
         END IF;
@@ -522,8 +542,10 @@ BEGIN
         IF v_found THEN
             RAISE EXCEPTION USING
                 ERRCODE = 'FLW04',
-                MESSAGE = format('flow_log is missing the events of write %s on %s/%s: they are in %s; capture is disabled or missing on %s',
-                                 p_write_id, p_aggregate_type, p_aggregate_id, v_rel, v_rel),
+                -- No aggregate id in the message (subject-linked; lands in logs and
+                -- flow_checkpoints.last_error): the write id and the type say which.
+                MESSAGE = format('flow_log is missing the events of write %s on %s: they are in %s; capture is disabled or missing on %s',
+                                 p_write_id, p_aggregate_type, v_rel, v_rel),
                 HINT = 'Enable the trigger flow_log_capture on that table (install_capture), then backfill the missing events.';
         END IF;
     END LOOP;
@@ -1087,6 +1109,50 @@ BEGIN
     SELECT e.log_rows INTO v_log
       FROM flow_erase_aggregate(p_aggregate_type, p_aggregate_id) e;
     RETURN v_log;
+END
+$$;
+
+-- Remove a subject-linked metadata key while retaining matching log rows.
+CREATE OR REPLACE FUNCTION flow_erase_event_metadata(p_key text, p_value text) RETURNS bigint
+    LANGUAGE plpgsql
+    SET search_path FROM CURRENT
+AS
+$$
+DECLARE
+    v_redacted bigint;
+BEGIN
+    UPDATE flow_log
+       SET metadata = metadata - p_key
+     WHERE metadata ->> p_key = p_value;
+    GET DIAGNOSTICS v_redacted = ROW_COUNT;
+    RETURN v_redacted;
+END
+$$;
+
+-- In-place payload/metadata erasure for retained event streams (tombstones) that keep
+-- their per-aggregate sequence rows so later events never trigger an ordering gap.
+CREATE OR REPLACE FUNCTION flow_tombstone_aggregate(
+    p_aggregate_type text,
+    p_aggregate_id text,
+    p_through_sequence bigint DEFAULT NULL
+) RETURNS bigint
+    LANGUAGE plpgsql
+    SET search_path FROM CURRENT
+AS
+$$
+DECLARE
+    v_rows bigint;
+BEGIN
+    UPDATE flow_log
+       SET payload = '{}'::jsonb,
+           metadata = '{}'::jsonb,
+           erased = true
+     WHERE aggregate_type = p_aggregate_type
+       AND aggregate_id = p_aggregate_id
+       AND (p_through_sequence IS NULL OR sequence <= p_through_sequence)
+       AND NOT erased;
+    GET DIAGNOSTICS v_rows = ROW_COUNT;
+    RETURN v_rows;
 END
 $$;
 

@@ -14,6 +14,11 @@ and share a version.
 * `WorkerBuilder::on_tick` observes completed live subscription and due-queue loop passes,
   with loop identity and outcomes for progress, idle, blocking, failures, and saturation.
 
+### Changed
+
+* Squashed the PostgreSQL migrations into `0001_initial.sql`. Reprovision development
+  databases created with the previous baseline before running `migrate` or `verify`.
+
 ## [0.2.3] - 2026-12-03
 
 ### Added
