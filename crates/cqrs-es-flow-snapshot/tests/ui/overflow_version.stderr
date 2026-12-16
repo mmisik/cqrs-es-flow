@@ -1,0 +1,5 @@
+error: `version` must be a positive integer within `1..=u32::MAX`
+ --> tests/ui/overflow_version.rs:4:22
+  |
+4 | #[snapshot(version = 4294967296)]
+  |                      ^^^^^^^^^^

@@ -8,6 +8,8 @@
     clippy::expect_used
 )]
 
+pub mod snapshot_fixture;
+
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

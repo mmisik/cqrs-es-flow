@@ -1,0 +1,41 @@
+[package]
+name = "cqrs-es-flow-snapshot"
+description = "Opt-in aggregate snapshot policy and EventStore adapter for cqrs-es-flow"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+authors.workspace = true
+include = ["src/**/*", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[features]
+default = ["macros"]
+## Re-export `#[derive(Snapshot)]`.
+macros = ["dep:cqrs-es-flow-derive"]
+## In-memory snapshot repository for tests and runs without a database.
+mem = []
+
+[dependencies]
+cqrs-es-flow-derive = { workspace = true, optional = true }
+cqrs-es.workspace = true
+metrics.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cqrs-es-flow-snapshot = { path = ".", features = ["macros", "mem"] }
+fastrand.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+trybuild.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

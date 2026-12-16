@@ -81,7 +81,9 @@ impl CaptureOptions {
 ///
 /// Besides the row trigger it installs an `AFTER TRUNCATE` trigger that empties `flow_log` when
 /// the events table is truncated (checkpoints stay valid; if several events tables feed one
-/// `flow_log`, truncating any of them empties the copy of all). Re-installing replaces both.
+/// `flow_log`, truncating any of them empties the copy of all). If aggregate snapshots are enabled,
+/// `TRUNCATE` on `events` does **not** clear `aggregate_snapshots`: stop concurrent snapshot
+/// writers and truncate `aggregate_snapshots` together with `events`. Re-installing replaces both.
 ///
 /// What the trigger does to an event is described in the README: a NUL (`\u0000`) or a lone
 /// surrogate escape in the payload or metadata becomes U+FFFD in the `flow_log` copy only, and an

@@ -28,16 +28,27 @@
 //!
 //! An erasure workflow that receives [`is_capture_conflict`] from a send erased the aggregate's
 //! events without forgetting its copy (or another writer did). The fix is the erasure, not the
-//! retry: call the forget hook for the aggregate named in the error, then send again. In
-//! Postgres SQL:
+//! retry: call the forget hook for the aggregate named in the error, then send again.
+//!
+//! In **event-only** Postgres SQL (no snapshots, or offline with snapshot writers and rebuilders
+//! stopped):
 //!
 //! ```sql
+//! -- If snapshots are enabled offline while writers/rebuilders are quiesced:
+//! -- DELETE FROM aggregate_snapshots WHERE aggregate_type = $1 AND aggregate_id = $2;
 //! DELETE FROM events WHERE aggregate_type = $1 AND aggregate_id = $2;
 //! SELECT flow_forget_aggregate($1, $2);
 //! ```
 //!
-//! or from Rust, `postgres_es_flow::forget_aggregate` (with the caller's transaction as the
-//! executor to make both deletions atomic). The forget hook erases the aggregate's rows in
+//! In **concurrent snapshot-enabled** deployments, standalone SQL `DELETE FROM aggregate_snapshots`
+//! is **unsafe** because it omits the per-stream advisory lock (allowing a concurrent
+//! `force_replace_snapshot` or append on a below-threshold stream to insert erased state before
+//! `DELETE FROM events` runs). Instead, run the erasure from Rust inside a `READ COMMITTED`
+//! transaction using `postgres_es_flow::snapshot::discard_snapshot_in_transaction` (or
+//! `lock_snapshot_stream_in_transaction` plus `DELETE`) **before** `DELETE FROM events` and
+//! `postgres_es_flow::forget_aggregate` / `postgres_es_flow::erase_aggregate` on `&mut *tx`.
+//! Omitting `aggregate_snapshots` cleanup or the stream lock leaves stale cached state that can be
+//! resurrected if the aggregate ID is recreated later and loaded through a snapshot store. The forget hook erases the aggregate's rows in
 //! **every** flow table (`flow_log`, `flow_waits`,
 //! `flow_commands`, its `flow_deadlines` and their history) — `postgres_es_flow::erase_aggregate`
 //! is the same erasure with a per-table report — and `postgres_es_flow::erase_instance` erases

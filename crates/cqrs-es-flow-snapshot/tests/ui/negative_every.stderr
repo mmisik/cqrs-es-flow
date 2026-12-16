@@ -1,0 +1,5 @@
+error: `every` must be a positive integer literal
+ --> tests/ui/negative_every.rs:4:20
+  |
+4 | #[snapshot(every = -5)]
+  |                    ^

@@ -1,0 +1,5 @@
+error: unknown key `unknown_key`; expected `every`, `version`, or `crate`
+ --> tests/ui/unknown_key.rs:4:12
+  |
+4 | #[snapshot(unknown_key = 1)]
+  |            ^^^^^^^^^^^

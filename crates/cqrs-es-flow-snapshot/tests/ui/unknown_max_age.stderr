@@ -1,0 +1,5 @@
+error: unknown key `max_age`; expected `every`, `version`, or `crate` (age-based snapshots are not supported)
+ --> tests/ui/unknown_max_age.rs:4:12
+  |
+4 | #[snapshot(max_age = 60)]
+  |            ^^^^^^^

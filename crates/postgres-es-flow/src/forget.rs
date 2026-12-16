@@ -53,11 +53,17 @@
 //! [`install_capture`](crate::install_capture)). The refusal is deliberate and the trigger does
 //! not erase the stale rows itself: at that moment they are the last copy of the erased events,
 //! and dropping them silently would be data destruction, not erasure. The remedy is exactly
-//! [`erase_aggregate`] (or [`forget_aggregate`]), then send again:
+//! [`erase_aggregate`] (or [`forget_aggregate`]), then send again — and if aggregate snapshots
+//! are enabled, acquire the stream lock and discard the cached snapshot row first in a Rust
+//! `READ COMMITTED` transaction via `snapshot::discard_snapshot_in_transaction` before deleting
+//! `events`, so concurrent snapshot writes or ID reuse cannot resurrect stale cached state:
 //!
 //! ```no_run
 //! # async fn demo(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
 //! let mut tx = pool.begin().await?;
+//! // Required in concurrent snapshot-enabled deployments: acquires the per-stream advisory
+//! // lock and deletes `aggregate_snapshots` before deleting events.
+//! // postgres_es_flow::snapshot::discard_snapshot_in_transaction(&mut tx, "Customer", "c-42").await?;
 //! sqlx::query("DELETE FROM events WHERE aggregate_type = $1 AND aggregate_id = $2")
 //!     .bind("Customer")
 //!     .bind("c-42")
@@ -68,7 +74,11 @@
 //! # Ok(()) }
 //! ```
 //!
-//! Plain SQL works as well: `SELECT * FROM flow_erase_aggregate('Customer', 'c-42')`.
+//! Plain SQL (`DELETE FROM events ...; SELECT * FROM flow_erase_aggregate('Customer', 'c-42')`)
+//! is safe for event-only deployments (or snapshot-enabled deployments only when all concurrent
+//! snapshot writers and rebuilders are stopped and `aggregate_snapshots` is also deleted in the
+//! same transaction); for concurrent snapshot-enabled deployments, the Rust transaction helper is
+//! required because plain SQL `DELETE FROM aggregate_snapshots` omits the per-stream advisory lock.
 //!
 //! Run it in the schema where the flow tables live (the connection's `search_path`).
 //!
@@ -115,8 +125,11 @@ pub struct InstanceErasure {
 /// Deletes every row **one aggregate** has in any flow table and reports what each table lost
 /// (`0` everywhere for an aggregate the flow tables do not know). Calls the SQL function
 /// `flow_erase_aggregate`; see the [crate-level docs](crate) for the exact coverage and what it
-/// deliberately leaves alone (the events table, the workflow instances that may carry the
-/// aggregate's data — use [`erase_instance`] for those —, view rows, backups).
+/// deliberately leaves alone (the events table, any consumer-owned `aggregate_snapshots` table —
+/// snapshot-enabled deployments must also discard the snapshot via
+/// `snapshot::discard_snapshot_in_transaction` before deleting `events` so ID reuse cannot
+/// resurrect stale cached state —, the workflow instances that may carry the aggregate's data —
+/// use [`erase_instance`] for those —, view rows, backups).
 ///
 /// Pass your transaction as the executor (`&mut *tx`) to make the erasure atomic with the
 /// deletion of the aggregate's events and anything else you erase there:
@@ -124,6 +137,7 @@ pub struct InstanceErasure {
 /// ```no_run
 /// # async fn demo(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
 /// let mut tx = pool.begin().await?;
+/// // Snapshot-enabled deployments: discard_snapshot_in_transaction(&mut tx, "Customer", "c-42").await?;
 /// sqlx::query("DELETE FROM events WHERE aggregate_type = $1 AND aggregate_id = $2")
 ///     .bind("Customer")
 ///     .bind("c-42")

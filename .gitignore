@@ -26,6 +26,9 @@ CLAUDE.local.md
 # Public documentation linked from the README
 /docs/**
 !/docs/architecture.md
+!/docs/design/
+!/docs/design/0003-aggregate-snapshots.md
+!/docs/design/0004-scaling-roadmap.md
 
 # Local copy of the PostgreSQL log prototype
 /spike/log-gate/

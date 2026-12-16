@@ -12,8 +12,18 @@ categories.workspace = true
 authors.workspace = true
 include = ["src/**/*", "migrations/*.sql", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
+[features]
+default = []
+## Opt-in aggregate snapshot store, DDL, schema verifier, and invalidation helpers.
+snapshot = ["dep:cqrs-es-flow-snapshot"]
+
+[[example]]
+name = "snapshots"
+required-features = ["snapshot"]
+
 [dependencies]
 cqrs-es-flow.workspace = true
+cqrs-es-flow-snapshot = { workspace = true, optional = true }
 cqrs-es.workspace = true
 chrono.workspace = true
 futures.workspace = true
@@ -29,6 +39,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 cqrs-es-flow = { workspace = true, features = ["macros", "testing", "conformance"] }
+cqrs-es-flow-snapshot = { workspace = true, features = ["macros", "mem"] }
 fastrand.workspace = true
 postgres-es.workspace = true
 sha2.workspace = true

@@ -1,0 +1,5 @@
+error: `every` must be a positive integer within `1..=u64::MAX`
+ --> tests/ui/overflow_every.rs:4:20
+  |
+4 | #[snapshot(every = 18446744073709551616)]
+  |                    ^^^^^^^^^^^^^^^^^^^^

@@ -48,6 +48,8 @@
 //! assert_eq!(CartEvent::Cleared.event_version(), "1.0");
 //! ```
 
+mod snapshot;
+
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, quote};
@@ -77,6 +79,26 @@ const ATTR: &str = "domain_event";
 pub fn derive_domain_event(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Implements `cqrs_es_flow_snapshot::Snapshot` for a struct or an enum.
+///
+/// Attributes (`#[snapshot(..)]`):
+///
+/// * `every = <positive integer>` (defaults to `1`): number of committed events between snapshot
+///   replacements (`1..=u64::MAX`).
+/// * `version = <positive integer>` (defaults to `1`): serialized aggregate state schema version
+///   (`1..=u32::MAX`), independent of domain event versions.
+/// * `crate = <path>`: replaces `::cqrs_es_flow_snapshot` for crates that re-export it.
+///
+/// Several `#[snapshot(..)]` attributes on one item are merged; duplicate keys, zero values,
+/// overflows, and unknown keys (including `max_age`) are compile errors.
+#[proc_macro_derive(Snapshot, attributes(snapshot))]
+pub fn derive_snapshot(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    snapshot::expand(&input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

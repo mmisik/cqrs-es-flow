@@ -1,0 +1,5 @@
+error: `every` must be at least 1
+ --> tests/ui/zero_every.rs:4:20
+  |
+4 | #[snapshot(every = 0)]
+  |                    ^

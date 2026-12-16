@@ -1,6 +1,6 @@
 [package]
 name = "cqrs-es-flow-derive"
-description = "#[derive(DomainEvent)] for cqrs-es."
+description = "#[derive(DomainEvent)] and #[derive(Snapshot)] for cqrs-es and cqrs-es-flow."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true

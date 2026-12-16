@@ -55,6 +55,8 @@ mod query;
 mod queue;
 mod restore;
 mod schema;
+#[cfg(feature = "snapshot")]
+pub mod snapshot;
 mod store;
 mod subscription;
 mod verify;

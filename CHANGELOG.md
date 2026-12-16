@@ -11,6 +11,15 @@ and share a version.
 
 ### Added
 
+* Opt-in aggregate snapshot policy crate `cqrs-es-flow-snapshot`, `#[derive(Snapshot)]` macro in
+  `cqrs-es-flow-derive`, and `SnapshotEventStore` implementing `cqrs_es::EventStore` with
+  differential tail replay, cache-miss fallback, bounded privacy-safe telemetry hooks, and
+  in-memory repository support (`mem` feature).
+* Optional `snapshot` feature on `postgres-es-flow` providing `PgSnapshotRepository`,
+  `pg_snapshot_store` / `pg_snapshot_cqrs`, consumer-owned `SNAPSHOTS_DDL` (`aggregate_snapshots`
+  keyed by `(aggregate_type, aggregate_id)`), `verify_snapshot_table`, and transaction-aware
+  `discard_snapshot_in_transaction` / `force_replace_snapshot_in_transaction`. Existing
+  event-only consumers and `0001_initial.sql` remain unchanged.
 * `WorkerBuilder::on_tick` observes completed live subscription and due-queue loop passes,
   with loop identity and outcomes for progress, idle, blocking, failures, and saturation.
 

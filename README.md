@@ -192,6 +192,9 @@ test suite. See the [changelog](CHANGELOG.md).
 
 ## Development
 
+[Phase 5 — Aggregate snapshots and differential replay](docs/design/0003-aggregate-snapshots.md)
+plans an optional snapshot crate, derive and PostgreSQL adapter.
+
 ```sh
 docker compose up -d                       # Postgres 16 (PG_VERSION=13|14|15|17 to switch)
 export DATABASE_URL=postgres://flow:flow@localhost:5432/flow

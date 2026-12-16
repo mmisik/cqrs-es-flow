@@ -4,6 +4,7 @@ members = [
     "crates/cqrs-es-flow",
     "crates/cqrs-es-flow-derive",
     "crates/cqrs-es-flow-macros",
+    "crates/cqrs-es-flow-snapshot",
     "crates/postgres-es-flow",
     "examples/checkout",
 ]
@@ -24,6 +25,7 @@ authors = ["Marek"]
 cqrs-es-flow = { path = "crates/cqrs-es-flow", version = "0.2.3", default-features = false }
 cqrs-es-flow-derive = { path = "crates/cqrs-es-flow-derive", version = "0.2.3" }
 cqrs-es-flow-macros = { path = "crates/cqrs-es-flow-macros", version = "0.2.3" }
+cqrs-es-flow-snapshot = { path = "crates/cqrs-es-flow-snapshot", version = "0.2.3", default-features = false }
 postgres-es-flow = { path = "crates/postgres-es-flow", version = "0.2.3" }
 
 cqrs-es = "0.5"
@@ -35,7 +37,7 @@ fastrand = "2"
 futures = "0.3"
 metrics = "0.24"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1.48", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

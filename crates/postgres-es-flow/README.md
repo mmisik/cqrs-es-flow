@@ -214,32 +214,50 @@ the event. Three situations need to be known.
   `flow_capture_conflict:` marker in the error chain), so an erasure workflow can react
   precisely: erase the stale copy, then send again. The trigger does not erase the stale rows
   itself — at that moment they are the last copy of the erased events. To re-create an
-  aggregate id, delete its events **and** forget its log copy, in one transaction if you can:
+  aggregate id in an **event-only** deployment (or in a snapshot-enabled deployment only while
+  all concurrent snapshot writers and rebuilders are stopped), delete its events **and** forget
+  its log copy — and, when snapshots exist offline, also delete its `aggregate_snapshots` row —
+  in one transaction:
 
   ```sql
   BEGIN;
+  -- Event-only deployments (no snapshots), or offline maintenance with snapshot writers stopped:
+  -- DELETE FROM aggregate_snapshots WHERE aggregate_type = 'Customer' AND aggregate_id = 'c-42';
   DELETE FROM events WHERE aggregate_type = 'Customer' AND aggregate_id = 'c-42';
   SELECT flow_forget_aggregate('Customer', 'c-42');   -- rows deleted from flow_log
   COMMIT;
   ```
 
-  From Rust: `postgres_es_flow::forget_aggregate` (or `erase_aggregate`, the same erasure with
-  the per-table report) with your transaction as the executor, or `PgFlowStore::forget_aggregate`
-  on the pool. `flow_forget_aggregate` erases the aggregate's rows in **every**
-  flow table (`flow_log`, `flow_waits`, `flow_commands`, its `flow_deadlines` and their history
-  — see "Retention and erasure" below), not only the log copy: the re-created aggregate's id is
-  writable, its ledger accepts its command ids again, and no command id of the erased aggregate
-  can raise `FLW01` any more. Events of that aggregate that a subscription has not yet consumed
-  are never delivered afterwards.
-  Forget an aggregate only together with its events: if its events stay and it gets new ones,
-  the next one has no predecessor in `flow_log` and the ordering guard parks the subscription.
+  In a **concurrent snapshot-enabled deployment**, standalone SQL `DELETE FROM aggregate_snapshots`
+  is **unsafe**: even if no snapshot row exists yet (for example, below the snapshot interval), a
+  row deletion takes no lock, so a concurrent `force_replace_snapshot` or command commit can still
+  write a snapshot before `DELETE FROM events` runs, and ID recreation would later replay the
+  erased state. Always erase from Rust inside a `READ COMMITTED` transaction using
+  `postgres_es_flow::snapshot::discard_snapshot_in_transaction(&mut tx, ...)` (or
+  `lock_snapshot_stream_in_transaction(&mut tx, ...)` plus an explicit `DELETE` for custom tables)
+  **before** deleting from `events` and calling `postgres_es_flow::forget_aggregate` (or
+  `erase_aggregate`, the same erasure with the per-table report) with `&mut *tx` as the executor.
+  Using `PgFlowStore::forget_aggregate` alone or omitting `aggregate_snapshots` cleanup in a
+  snapshot-enabled database leaves any cached snapshot intact, so recreating the same aggregate ID
+  (even via the event-only store) would otherwise replay stale state on the next snapshot-store load. `flow_forget_aggregate` erases the
+  aggregate's rows in **every** flow table (`flow_log`, `flow_waits`, `flow_commands`, its
+  `flow_deadlines` and their history — see "Retention and erasure" below), not only the log
+  copy: the re-created aggregate's id is writable, its ledger accepts its command ids again, and
+  no command id of the erased aggregate can raise `FLW01` any more. Events of that aggregate
+  that a subscription has not yet consumed are never delivered afterwards.
+  Forget an aggregate only together with its events (and any cached snapshot): if its events
+  stay and it gets new ones, the next one has no predecessor in `flow_log` and the ordering guard
+  parks the subscription.
 * **`TRUNCATE` of the events table.** `install_capture` also installs an `AFTER TRUNCATE`
   trigger that empties `flow_log` (a `DELETE`, not a `TRUNCATE`: it takes no `ACCESS EXCLUSIVE`
   lock on `flow_log`, so running subscriptions are not stalled). `position` and `tx` keep
   increasing, so checkpoints stay valid: a subscription simply sees the events written after the
-  `TRUNCATE`. If several events tables feed one `flow_log`, truncating any of them empties the
-  copy of all of them. `TRUNCATE` of `flow_log` itself, or `DELETE` of rows from it, is on you
-  (it parks subscriptions whose events lose their predecessor, see below).
+  `TRUNCATE`. If aggregate snapshots are enabled, `TRUNCATE` on `events` does **not** clear
+  consumer-owned `aggregate_snapshots`: stop concurrent snapshot writers and truncate
+  `aggregate_snapshots` together with `events` (`TRUNCATE events, aggregate_snapshots;`). If
+  several events tables feed one `flow_log`, truncating any of them empties the copy of all of
+  them. `TRUNCATE` of `flow_log` itself, or `DELETE` of rows from it, is on you (it parks
+  subscriptions whose events lose their predecessor, see below).
 
 ## Backups and restores
 
@@ -373,21 +391,36 @@ coverage:
 | `flow_history`  | the history rows of those deadlines          |
 
 The SQL function deliberately does **not** touch the postgres-es `events` table (delete those
-rows yourself, in the same transaction), the workflow instances that may carry the subject's
-data (below), `flow_view_rows`-owned projection rows ("Views" above), `flow_checkpoints`
-(positions, no aggregate data) or anything outside the flow schema (your projections, search
-indexes, backups). Two per-aggregate slices the tables do not have, for the record: the
-checkpoints' `last_error` texts and history `detail` texts are app-supplied — review what your
-own errors put there.
+rows yourself, in the same transaction), any consumer-owned `aggregate_snapshots` table (if
+snapshots are enabled, acquire the stream lock and delete the snapshot row in the same
+transaction — e.g. `postgres_es_flow::snapshot::discard_snapshot_in_transaction(&mut tx, ...)` —
+**before** deleting `events`, otherwise recreating the aggregate ID even through the event-only
+store will serve the old cached state on future snapshot loads), the workflow instances that may
+carry the subject's data (below), `flow_view_rows`-owned projection rows ("Views" above),
+`flow_checkpoints` (positions, no aggregate data) or anything outside the flow schema (your
+projections, search indexes, backups). Two per-aggregate slices the tables do not have, for the
+record: the checkpoints' `last_error` texts and history `detail` texts are app-supplied — review
+what your own errors put there.
 
-The full erasure of a subject, in one transaction:
+The full erasure of a subject in an **event-only** deployment (or offline with snapshot writers and
+rebuilders stopped), in one transaction:
 
 ```sql
 BEGIN;
+-- Event-only deployments (no snapshots), or offline maintenance with snapshot writers stopped:
+-- DELETE FROM aggregate_snapshots WHERE aggregate_type = 'Customer' AND aggregate_id = 'c-42';
 DELETE FROM events WHERE aggregate_type = 'Customer' AND aggregate_id = 'c-42';
 SELECT * FROM flow_erase_aggregate('Customer', 'c-42');
 COMMIT;
 ```
+
+In a **concurrent snapshot-enabled deployment**, standalone SQL erasure is **unsafe** because
+`DELETE FROM aggregate_snapshots` does not acquire the per-stream advisory lock (even when no row
+exists yet, e.g. below the snapshot threshold), allowing a concurrent `force_replace_snapshot` or
+append to materialize erased state before `DELETE FROM events` executes. Use a Rust `READ COMMITTED`
+transaction calling `postgres_es_flow::snapshot::discard_snapshot_in_transaction(&mut tx, ...)` (or
+`lock_snapshot_stream_in_transaction` plus `DELETE` on custom tables) first, then `DELETE FROM events`,
+then `postgres_es_flow::erase_aggregate(&mut *tx, ...)` in the same transaction.
 
 If the erasure is missed, the aggregate's id is unwritable until the copy is erased: the
 re-creation fails with the capture conflict (SQLSTATE `FLW02`, marker
@@ -614,8 +647,71 @@ in the design-phase benchmarks, independent of this crate): its `snapshots` prim
 aggregate loads diverging state; `update()` commits the events *before* checking the snapshot
 row count and then returns `AggregateConflict` for a command that did commit (a retry applies it
 twice); and once duplicate snapshot rows exist the update fails permanently. The event log in
-`flow_log` stays correct regardless. Use the plain event store (`postgres_cqrs`) or the aggregate
-store (`postgres_aggregate_cqrs`).
+`flow_log` stays correct regardless. Use the plain event store (`postgres_cqrs`), the aggregate
+store (`postgres_aggregate_cqrs`), or `postgres-es-flow`'s opt-in `snapshot` feature below.
+
+## Opt-in aggregate snapshots (`snapshot` feature)
+
+Enable the `snapshot` feature on `postgres-es-flow` (and `cqrs-es-flow-snapshot` for `#[derive(Snapshot)]`)
+to accelerate aggregates with long histories without changing event-only tables or `0001_initial.sql`:
+
+```toml
+cqrs-es-flow-snapshot = "0.2.3"
+postgres-es-flow = { version = "0.2.3", features = ["snapshot"] }
+```
+
+* **Opt in per aggregate:** derive `#[derive(Snapshot)]` with `#[snapshot(every = 100, version = 1)]`
+  (both default to `1`). `version` tracks serialized aggregate schema independently of domain event versions.
+* **Consumer-owned DDL & verifier:** provision `SNAPSHOTS_DDL` (`aggregate_snapshots`, keyed by
+  `(aggregate_type, aggregate_id)` — distinct from upstream `snapshots`), and verify it with
+  `verify_snapshot_table(&pool, "aggregate_snapshots")` (read-only `REPEATABLE READ`, `AccessShareLock` only).
+* **Explicit constructors:** `pg_snapshot_store::<A>(pool)` or `pg_snapshot_cqrs::<A>(pool, queries, services)`
+  require `A: Snapshot`. Existing `postgres_cqrs` / `PgFlowStore::new` constructors stay unchanged.
+* **Grants:** grant the runtime role `SELECT, INSERT, UPDATE, DELETE` on `aggregate_snapshots` and
+  `SELECT, INSERT` on `events`.
+* **Erasure, redaction & isolation:** `erase_aggregate` does not touch `aggregate_snapshots` (so
+  event-only schemas stay unchanged). All locked snapshot write and maintenance helpers require
+  `READ COMMITTED` transaction isolation (rejecting `REPEATABLE READ` / `SERIALIZABLE` so a
+  frozen MVCC snapshot cannot resurrect erased or redacted state while waiting on the lock).
+  Inside an erasure transaction, you must **both** acquire the per-stream advisory lock first
+  **and** delete any snapshot row in the same transaction: either call
+  `discard_snapshot_in_transaction(&mut tx, A::TYPE, id)` first (which locks the stream and
+  deletes from `aggregate_snapshots`), or call `lock_snapshot_stream_in_transaction(&mut tx, A::TYPE, id)`
+  first and explicitly delete the stream's row from your snapshot table (for custom tables or
+  explicit `DELETE` statements), *before* `DELETE FROM events` and `erase_aggregate`. Acquiring
+  the lock alone without deleting the snapshot row leaves erased state in storage. When redacting
+  `events` in place, `tail_token` only covers events after a cached snapshot
+  (`sequence > last_sequence`), so you **must** also call `discard_snapshot_in_transaction` (before
+  updating `events`) or `force_replace_snapshot_in_transaction::<A>(&mut tx, id)` (after updating
+  `events` under the stream lock) in the same transaction; readers both with and without a loaded
+  snapshot are then fenced out with `AggregateConflict`.
+* **Stream integrity & operating modes:** normal `load_aggregate` and `commit` paths
+  verify stream bounds (`ORDER BY sequence DESC/ASC LIMIT 1` on `events_pkey`), snapshot
+  boundary existence at `sequence = S` (`MAX == S` or `events_pkey` lookup when `S < head`), and
+  tail continuity (`sequence > S`) in `O(1 + tail)` index operations without `COUNT(*)` full-stream
+  scans (catching `sequence <= 0`, `min != 1`, `head < S`, missing boundary `S`, tail gaps, and
+  full-replay gaps). In default differential mode, historical rows strictly inside `2..=S-1`
+  covered by a valid cached snapshot are checked via `SnapshotEventStore::verify_stream_integrity`
+  (or `PgSnapshotRepository::verify_stream_integrity`) or `load_events`. On a writable primary,
+  `load_aggregate` conditionally removes the exact row rejected for corruption, mismatched
+  identity or a sequence ahead of the stream, even if its schema version also differs.
+  A concurrent repair survives both replay and a subsequent below-threshold append.
+* **Optional event guard.** Run `install_snapshot_events_guard(&pool, "events", "aggregate_snapshots")`
+  to protect against out-of-band mutations and event-only appends that reach an invalid snapshot's
+  sequence before a reader can discard it. **Rerun the installer on databases with an earlier
+  guard** to replace the triggers. All writers to guarded events, including event-only writers,
+  need `READ COMMITTED` isolation and permission to read and delete snapshot rows.
+  `BEFORE INSERT` locks the stream before the event key. `AFTER INSERT` invalidates stale
+  snapshots only for rows actually inserted. Transactions writing multiple streams should
+  acquire stream locks in a consistent order. Updates and deletes invalidate affected streams,
+  and truncation clears the snapshot table.
+* **Upgrades & fallback:** bump `#[snapshot(version = N)]` when serialized aggregate layout changes
+  incompatibly (old rows are treated as cache misses and repaired on the next eligible append).
+  Falling back to event-only mode (`postgres_cqrs`) requires no migration because `events` remains
+  authoritative.
+* **Bounded telemetry:** `SnapshotEventStore::on_load` and `on_commit` report outcomes, replay counts,
+  both domain payload (`snapshot_bytes`) and storage-encoded (`encoded_snapshot_bytes`) JSON sizes,
+  and timings without aggregate IDs or payloads. See `examples/snapshots.rs`.
 
 ## Migrations
 
@@ -644,6 +740,7 @@ ledger, so `migrate` would try to apply them again.
 | `migrations/0001_initial.sql` | Complete Flow schema, including capture, workflow diagnostics, erasure, tombstones, retention, and restore helpers |
 | `src/install.rs`, `src/forget.rs`, `src/prune.rs`, `src/restore.rs` | `install_capture`, `erase_aggregate` / `forget_aggregate` / `erase_instance` / `tombstone_aggregate`, `prune`, `rebase_after_logical_restore`, `committed_head` |
 | `src/view.rs` | `PgViewHandler` |
+| `src/snapshot.rs` | `PgSnapshotRepository`, `SNAPSHOTS_DDL`, `verify_snapshot_table`, invalidation helpers (`snapshot` feature) |
 | `src/log.rs` | gap-safe batch read with the ordering guard, peek |
 | `src/subscription.rs` | `PgTx`, `begin`, `wait_for_log`, failure bookkeeping |
 | `src/queue.rs`, `src/writes.rs`, `src/control.rs` | the due queue, transactional writes, operator actions |

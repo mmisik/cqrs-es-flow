@@ -217,6 +217,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cqrs-es-flow-snapshot"
+version = "0.2.3"
+dependencies = [
+ "cqrs-es",
+ "cqrs-es-flow-derive",
+ "cqrs-es-flow-snapshot",
+ "fastrand",
+ "metrics",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "trybuild",
+]
+
+[[package]]
 name = "crc"
 version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -998,6 +1015,7 @@ dependencies = [
  "chrono",
  "cqrs-es",
  "cqrs-es-flow",
+ "cqrs-es-flow-snapshot",
  "fastrand",
  "futures",
  "metrics",

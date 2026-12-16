@@ -1,0 +1,5 @@
+error: `version` must be at least 1
+ --> tests/ui/zero_version.rs:4:22
+  |
+4 | #[snapshot(version = 0)]
+  |                      ^

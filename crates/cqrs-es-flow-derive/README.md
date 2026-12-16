@@ -76,6 +76,27 @@ There is deliberately no `rename`. cqrs-es-flow selects events by name
 (`#[event_handler(events = ..)]`, `#[awaits]`, `#[wakes_on]`, `Filter`), and relies on
 `event_type()` being the variant's name. A rename would break those filters silently.
 
+## `#[derive(Snapshot)]`
+
+Opt-in aggregate snapshot policy for [`cqrs-es-flow-snapshot`](https://crates.io/crates/cqrs-es-flow-snapshot):
+
+```rust,ignore
+use cqrs_es_flow_snapshot::Snapshot;
+
+#[derive(Snapshot)]
+#[snapshot(every = 100, version = 1)]
+pub struct Discount {
+    pub code: String,
+    pub uses: u64,
+}
+```
+
+Both `every` (snapshot interval in events, `1..=u64::MAX`) and `version` (state schema version,
+`1..=u32::MAX`) default to `1`. Attributes may be split across multiple `#[snapshot(..)]` lines;
+zero values, overflows, duplicate keys, field/variant attributes, unions, and unknown keys
+(including `max_age`) are rejected at compile time. Generics and `where` clauses are preserved.
+Use `crate = <path>` to point at a re-export of `cqrs_es_flow_snapshot`.
+
 ## License
 
 Licensed under either of Apache License, Version 2.0 or
