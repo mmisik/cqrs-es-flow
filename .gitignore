@@ -29,6 +29,11 @@ CLAUDE.local.md
 !/docs/design/
 !/docs/design/0003-aggregate-snapshots.md
 !/docs/design/0004-scaling-roadmap.md
+!/docs/design/0005-partitioned-subscriptions.md
+!/docs/design/0006-postgresql-partitioning-retention-archival.md
+!/docs/design/0007-read-replica-routing.md
+!/docs/design/0008-database-sharding.md
+!/docs/design/0009-cross-shard-workflows.md
 
 # Local copy of the PostgreSQL log prototype
 /spike/log-gate/

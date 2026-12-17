@@ -311,8 +311,10 @@ The procedure:
    `flow_checkpoints`, `flow_sagas`, `flow_waits`, `flow_deadlines`, `flow_history`,
    `flow_commands`, `flow_view_rows`, `flow_capture_tables` and your projection tables. A plain
    `pg_dump` of the database does that in one snapshot.
-2. Keep workers and event writers stopped until rebasing finishes. The guard refuses work and
-   captured writes if they start early.
+2. Keep workers and event writers stopped. Apply pending Flow migrations through at least
+   `0002_restore_command_ids.sql` using your usual migration tool. Always finish the restore
+   even when `restored_from_another_cluster` returns false. The guard checks log progress
+   and does not detect a command ledger restored on its own.
 3. Run `postgres_es_flow::rebase_after_logical_restore(&pool)` (or `store.rebase_after_logical_restore()`),
    or in SQL, in autocommit mode:
 
@@ -328,14 +330,18 @@ The procedure:
    old order, and moves every checkpoint and every workflow boundary to match. Rows that no stored
    boundary tells apart share one new transaction; rows that a boundary does tell apart get their own,
    in order, so every boundary keeps seeing exactly the events it saw. An interrupted run continues
-   where it stopped when called again; a second run on a rebased database does nothing.
-4. Start the workers. Subscriptions resume exactly where the dump left them; workflows that were
-   waiting keep waiting, and wake on the same events they would have.
+   where it stopped when called again.
 
-What the rebase does not change: work after the dump is lost, as with a physical restore (above, the
-same three points apply); projections in this database were dumped with their checkpoints and stay
-consistent, projections elsewhere need a rebuild; event positions are renumbered, so every token
-issued before the restore is meaningless (a wait for one times out).
+   The final step scans `flow_commands` even if there is no log work. It sets imported
+   transaction IDs that could match active or future local writers to zero, preserving
+   command keys and retention timestamps. This prevents a retry from being mistaken for
+   another event in the original transaction. Repeating the operation is safe.
+4. Restart workers and event writers. Subscriptions resume where the dump left them.
+   Waiting workflows wake on the same events they would have before the restore.
+
+Work after the dump is lost, as with a physical restore. Projections in this database were
+dumped with their checkpoints and stay consistent. Rebuild projections stored elsewhere.
+Discard tokens issued before the restore because numeric positions can be reused.
 
 Alternatively, if you do not need the in-flight workflows, restore only the events table, install
 capture with `backfill` on an empty `flow_log` (new positions, new ids), and rebuild every projection
@@ -723,9 +729,13 @@ processes may call it at once, and it is idempotent. If a script that was alread
 longer matches the one this version ships, or the ledger lists a migration this version does not
 know, it stops with an error naming the version and changes nothing.
 
-`0001_initial.sql` creates the complete Flow schema in one transaction. If a local development
+`0001_initial.sql` creates the baseline Flow schema in one transaction. If a local development
 database was provisioned with the earlier split migrations, reprovision it with the consolidated
 baseline. The ledger records the earlier scripts and `migrate` and `verify` reject that schema.
+
+`0002_restore_command_ids.sql` upgrades the baseline in place. It also scans the command
+ledger once to protect databases previously restored with version 1. Allow time for this
+scan and updates to affected rows. It cannot undo duplicate effects already committed.
 
 If you manage your schema with another tool (Flyway, `refinery`, `psql`, ...), take the scripts
 from `postgres_es_flow::MIGRATIONS` (an ordered slice of `version`, `description`, `sql`), apply
@@ -737,7 +747,8 @@ ledger, so `migrate` would try to apply them again.
 | File | |
 |---|---|
 | `src/schema.rs` | `migrate`, `MIGRATIONS`, the `flow_schema_migrations` ledger |
-| `migrations/0001_initial.sql` | Complete Flow schema, including capture, workflow diagnostics, erasure, tombstones, retention, and restore helpers |
+| `migrations/0001_initial.sql` | Baseline Flow schema, including capture, workflow diagnostics, erasure, tombstones, retention, and restore helpers |
+| `migrations/0002_restore_command_ids.sql` | Command deduplication repair on upgrade and logical restore |
 | `src/install.rs`, `src/forget.rs`, `src/prune.rs`, `src/restore.rs` | `install_capture`, `erase_aggregate` / `forget_aggregate` / `erase_instance` / `tombstone_aggregate`, `prune`, `rebase_after_logical_restore`, `committed_head` |
 | `src/view.rs` | `PgViewHandler` |
 | `src/snapshot.rs` | `PgSnapshotRepository`, `SNAPSHOTS_DDL`, `verify_snapshot_table`, invalidation helpers (`snapshot` feature) |

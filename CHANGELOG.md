@@ -28,6 +28,13 @@ and share a version.
 * Squashed the PostgreSQL migrations into `0001_initial.sql`. Reprovision development
   databases created with the previous baseline before running `migrate` or `verify`.
 
+### Fixed
+
+* PostgreSQL logical restores now prevent imported command transaction IDs from
+  admitting duplicate events. Apply migration `0002_restore_command_ids.sql` to
+  upgrade the consolidated baseline and repair earlier restores. Run
+  `rebase_after_logical_restore` after every logical restore, even with no log work.
+
 ## [0.2.3] - 2026-12-03
 
 ### Added

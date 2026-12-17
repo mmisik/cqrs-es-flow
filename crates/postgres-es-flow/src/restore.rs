@@ -36,8 +36,9 @@ pub struct RebaseReport {
 
 /// Makes a logically restored database usable: gives every restored `flow_log` row a
 /// transaction id of *this* cluster, in the old order, and rewrites the checkpoints and the
-/// workflows' boundary snapshots to match. Returns `RebaseReport::default()` when there is
-/// nothing to do, so it is safe to call after every restore.
+/// workflows' boundary snapshots to match. With migration 0002, the final step also retires
+/// imported command transaction IDs that can collide with local writers. This check runs even
+/// when there is no log work and the report is `RebaseReport::default()`.
 ///
 /// **Why.** `flow_log` orders events by `(tx, position)`, `tx` being the writer's transaction
 /// id, and checkpoints and boundary snapshots store those ids too. A logical restore
@@ -53,12 +54,13 @@ pub struct RebaseReport {
 /// against the half-restored state; and an `INSERT` into `flow_log` fails with SQLSTATE `FLW03`,
 /// so a command whose events would be captured fails instead of being ordered wrongly.
 ///
-/// **How to run it.** Stop workers and event writers, then call it once on the restored database.
+/// **How to run it.** Stop workers and event writers, apply any pending Flow migrations and
+/// call this once after every logical restore, even if [`restored_from_another_cluster`] is false.
 /// Keeping writers stopped lets the restore finish without commands receiving `FLW03`.
 /// Each group of rows is rewritten in its own transaction to get a new transaction id.
 /// An interrupted run continues where it stopped. Concurrent calls take turns on an advisory lock.
 /// Event positions are renumbered, so positions and read-your-writes tokens issued before the
-/// restore are meaningless afterwards (a wait for one times out). The postgres-es `events`
+/// restore must be discarded because numeric positions can be reused. The postgres-es `events`
 /// table is not touched.
 ///
 /// Plain SQL does the same, in autocommit mode (not inside `BEGIN`):
@@ -101,6 +103,8 @@ pub async fn rebase_after_logical_restore(pool: &PgPool) -> Result<RebaseReport,
 /// Whether `flow_log`, a checkpoint or a boundary snapshot holds a transaction id this cluster
 /// has not handed out yet: the database was restored logically and
 /// [`rebase_after_logical_restore`] has not run. Calls the SQL function `flow_log_from_future`.
+/// This probe does not inspect the command ledger. Always finish a logical restore even if
+/// this returns false.
 pub async fn restored_from_another_cluster(pool: &PgPool) -> Result<bool, FlowError> {
     sqlx::query_scalar("SELECT flow_log_from_future()")
         .fetch_one(pool)

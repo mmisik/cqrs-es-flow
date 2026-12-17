@@ -21,8 +21,7 @@ use uuid::Uuid;
 
 const SHIFT: i64 = 1_000_000_000;
 
-/// Moves every transaction id stored by flow `SHIFT` ahead: `flow_log.tx`, the checkpoints and
-/// the boundary snapshots.
+/// Moves the log, command ledger, checkpoints and boundary snapshots `SHIFT` ahead.
 async fn arrive_from_a_cluster_ahead(pool: &PgPool) {
     let shift = |col: &str| format!("({col}::text::numeric + {SHIFT})::text::xid8");
     let snap = |col: &str| {
@@ -37,6 +36,7 @@ async fn arrive_from_a_cluster_ahead(pool: &PgPool) {
     };
     for sql in [
         format!("UPDATE flow_log SET tx = {}", shift("tx")),
+        format!("UPDATE flow_commands SET tx = {}", shift("tx")),
         format!(
             "UPDATE flow_checkpoints SET tx = {} WHERE tx <> '0'",
             shift("tx")
@@ -102,6 +102,97 @@ fn sqlstate(err: &sqlx::Error) -> Option<String> {
     err.as_database_error()
         .and_then(|d| d.code())
         .map(|c| c.into_owned())
+}
+
+const COMMAND_BATCH: &str = r#"
+    INSERT INTO events
+    SELECT 'T', 'a', n, 'Added', '1', '{}', json_build_object('flow.command_id', $1::text)
+      FROM generate_series($2::bigint, $2::bigint + 1) AS n"#;
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn restored_command_cannot_reuse_the_retrying_transactions_id(pool: PgPool) {
+    setup(&pool).await;
+    sqlx::query(COMMAND_BATCH)
+        .bind("original")
+        .bind(1_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    arrive_from_a_cluster_ahead(&pool).await;
+
+    // Reserve the exact destination xid instead of guessing the cluster's next xid while
+    // concurrent tests allocate them. READ COMMITTED sees the completed restore on retry.
+    let mut retry = pool.begin().await.unwrap();
+    let xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+        .fetch_one(&mut *retry)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE flow_commands SET tx = $1::text::xid8")
+        .bind(xid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = rebase_after_logical_restore(&pool).await.unwrap();
+    assert_eq!(report.rows, 2);
+    let err = sqlx::query(COMMAND_BATCH)
+        .bind("original")
+        .bind(3_i64)
+        .execute(&mut *retry)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(&err).as_deref(), Some("FLW01"));
+    retry.rollback().await.unwrap();
+
+    // A genuinely new command may still insert several events with one command ID.
+    sqlx::query(COMMAND_BATCH)
+        .bind("new")
+        .bind(3_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM flow_log),
+                (SELECT count(*) FROM flow_commands)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (4, 4, 2));
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn finish_repairs_a_future_command_id_even_without_log_work(pool: PgPool) {
+    setup(&pool).await;
+    sqlx::query(COMMAND_BATCH)
+        .bind("original")
+        .bind(1_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // An earlier version already rebased the log. Only the ledger is still foreign.
+    sqlx::query("UPDATE flow_commands SET tx = (tx::text::bigint + $1)::text::xid8")
+        .bind(SHIFT)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = sqlx::query_scalar::<_, String>("SELECT recorded_at::text FROM flow_commands")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT flow_rebase_finish()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ledger = "SELECT tx::text, recorded_at::text, xmin::text FROM flow_commands";
+    let repaired: (String, String, String) = sqlx::query_as(ledger).fetch_one(&pool).await.unwrap();
+    assert_eq!(repaired.0, "0");
+    assert_eq!(repaired.1, before);
+    assert_eq!(
+        rebase_after_logical_restore(&pool).await.unwrap(),
+        RebaseReport::default()
+    );
+    let again: (String, String, String) = sqlx::query_as(ledger).fetch_one(&pool).await.unwrap();
+    assert_eq!(again, repaired);
 }
 
 #[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]

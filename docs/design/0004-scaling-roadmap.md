@@ -19,6 +19,24 @@ meets its latency, capacity and recovery targets.
 | One primary saturates under independent writes | Route groups of related streams to separate primaries | E |
 | Work spans databases or a shard becomes unbalanced | Deliver durable messages and move ownership safely | F |
 
+### Implementation plans
+
+Use 6.1–6.4 to establish a baseline. Each plan expands the indicated roadmap
+tasks. Track implementation in the linked checklist and mark a roadmap task
+complete once its acceptance criteria and the relevant checks in 6.15 pass.
+
+| Design | Priority | Roadmap tasks | Start when |
+| --- | --- | --- | --- |
+| [0005 — Partitioned subscriptions and parallel projections](0005-partitioned-subscriptions.md) | High | B · 6.5–6.7 | Independent projection work falls behind |
+| [0006 — PostgreSQL table partitioning, retention and archival](0006-postgresql-partitioning-retention-archival.md) | High | C · 6.8–6.9 | Storage growth or maintenance exceeds budget |
+| [0007 — Read replica routing and consistency guarantees](0007-read-replica-routing.md) | Medium | D · 6.10 | Read traffic limits primary capacity |
+| [0008 — Database sharding and shard-aware consistency tokens](0008-database-sharding.md) | Medium | E · 6.11–6.12 | Writes or isolation requirements justify multiple primaries |
+| [0009 — Cross-shard workflows and online rebalancing](0009-cross-shard-workflows.md) | Later | F · 6.13–6.14 | Fixed ownership in 0008 is qualified and work must cross or move between shards |
+
+0005–0008 can proceed independently after the baseline. Qualify combinations
+before enabling them together. For example, a replica serving a partitioned projection must
+check coverage for every partition of its active generation.
+
 ### Invariants
 
 - Events remain authoritative. Preserve full replay, snapshot invalidation,

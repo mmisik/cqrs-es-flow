@@ -46,7 +46,7 @@ jobs:
         postgres: ["13", "14", "15", "16", "17"]
     services:
       postgres:
-        image: postgres:${{ matrix.postgres }}-alpine
+        image: public.ecr.aws/docker/library/postgres:${{ matrix.postgres }}-alpine
         env:
           POSTGRES_USER: flow
           POSTGRES_PASSWORD: flow
