@@ -659,12 +659,24 @@ store (`postgres_aggregate_cqrs`), or `postgres-es-flow`'s opt-in `snapshot` fea
 ## Opt-in aggregate snapshots (`snapshot` feature)
 
 Enable the `snapshot` feature on `postgres-es-flow` (and `cqrs-es-flow-snapshot` for `#[derive(Snapshot)]`)
-to accelerate aggregates with long histories without changing event-only tables or `0001_initial.sql`:
+to accelerate aggregates with long histories without changing event-only tables or `0001_initial.sql`.
+
+For a local consumer, copy the workspace `Cargo.toml` and `crates/` into `flow/` alongside
+the application's manifest. Keep Flow in its own workspace so its crates inherit the correct
+package metadata and dependencies. For a standalone application, use the following manifest entries.
 
 ```toml
-cqrs-es-flow-snapshot = "0.2.3"
-postgres-es-flow = { version = "0.2.3", features = ["snapshot"] }
+[workspace]
+exclude = ["flow"]
+
+[dependencies]
+cqrs-es-flow-snapshot = { path = "flow/crates/cqrs-es-flow-snapshot" }
+postgres-es-flow = { path = "flow/crates/postgres-es-flow", features = ["snapshot"] }
 ```
+
+From a full Flow checkout, set `DATABASE_URL` to a disposable PostgreSQL database and run
+`cargo run --locked -p postgres-es-flow --all-features --example snapshots`. The example
+creates the event and snapshot tables, applies Flow migrations and installs capture.
 
 * **Opt in per aggregate:** derive `#[derive(Snapshot)]` with `#[snapshot(every = 100, version = 1)]`
   (both default to `1`). `version` tracks serialized aggregate schema independently of domain event versions.

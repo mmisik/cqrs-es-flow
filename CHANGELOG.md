@@ -4,8 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-The four crates (`cqrs-es-flow`, `cqrs-es-flow-derive`, `cqrs-es-flow-macros`, `postgres-es-flow`) are released together
-and share a version.
+The five workspace libraries share a version and are released together.
 
 ## [Unreleased]
 
@@ -30,6 +29,8 @@ and share a version.
 
 ### Fixed
 
+* Require `serde_json` 1.0.157 or later to address RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  and RUSTSEC-2026-0659. The lockfile replaces the yanked Serde 1.0.229 packages with 1.0.230.
 * PostgreSQL logical restores now prevent imported command transaction IDs from
   admitting duplicate events. Apply migration `0002_restore_command_ids.sql` to
   upgrade the consolidated baseline and repair earlier restores. Run

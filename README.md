@@ -97,7 +97,8 @@ processing from the beginning of the captured log. See the
 |---|---|
 | [`cqrs-es-flow`](crates/cqrs-es-flow) | Core traits, `Worker`, in-memory store (`MemFlowStore`), `WorkflowTest` harness |
 | [`cqrs-es-flow-macros`](crates/cqrs-es-flow-macros) | `#[workflow]`, `#[event_handler]`, `#[derive(Deadline)]`, `#[derive(Command)]` (use them through `cqrs-es-flow`) |
-| [`cqrs-es-flow-derive`](crates/cqrs-es-flow-derive) | `#[derive(DomainEvent)]` (use it through `cqrs-es-flow`; no flow dependency) |
+| [`cqrs-es-flow-derive`](crates/cqrs-es-flow-derive) | Derives for `DomainEvent` and `Snapshot` |
+| [`cqrs-es-flow-snapshot`](crates/cqrs-es-flow-snapshot) | Snapshot policy, `#[derive(Snapshot)]`, differential replay and an optional in-memory repository |
 | [`postgres-es-flow`](crates/postgres-es-flow) | Postgres backend: capture trigger, gap-safe log reader, `PgFlowStore`, `PgTx` |
 | [`examples/checkout`](examples/checkout) | The end-to-end example (not published) |
 
@@ -192,8 +193,10 @@ test suite. See the [changelog](CHANGELOG.md).
 
 ## Development
 
-[Phase 5 — Aggregate snapshots and differential replay](docs/design/0003-aggregate-snapshots.md)
-plans an optional snapshot crate, derive and PostgreSQL adapter.
+For long event streams, enable the `snapshot` feature on `postgres-es-flow` and derive
+`Snapshot` from `cqrs-es-flow-snapshot`. The [runnable example](crates/postgres-es-flow/examples/snapshots.rs)
+shows how to provision the table, replace or discard a snapshot and switch back to event-only
+replay. See [design 0003](docs/design/0003-aggregate-snapshots.md) for the contract and benchmarks.
 
 ```sh
 docker compose up -d                       # Postgres 16 (PG_VERSION=13|14|15|17 to switch)

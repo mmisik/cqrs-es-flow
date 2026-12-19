@@ -1,6 +1,6 @@
 # Design 0003 — Phase 5 — Aggregate snapshots and differential replay
 
-**Status** [ ] In progress (awaiting commit and CI MSRV/deny matrix)
+**Status** [ ] Local verification passed. Task 5.8 awaits the published revision and its green CI run.
 
 ## Contract
 
@@ -9,7 +9,7 @@ changes how much history a command reads and how often the store rewrites state.
 It must preserve the state, events, errors and receipts of full replay.
 
 ```rust,ignore
-// Proposed syntax. Other aggregate derives and fields omitted.
+// Other aggregate derives and fields omitted.
 #[derive(Snapshot)]
 struct Order { /* ... */ }
 
@@ -187,7 +187,43 @@ Observed against `cqrs-es 0.5.0`, `postgres-es 0.5.0`, `sqlx 0.8.6`, PostgreSQL 
 
 ## Verification Record
 
-- **Working tree base revision:** `8d1dd213feafc5970add878cd9437a852cd2c29d` (immutable consumer revision pending commit & CI).
+### Consumer handoff (5.8)
+
+The [snapshot implementation](https://github.com/mmisik/cqrs-es-flow/commit/e899d2c8602cc19ae29d1f07029369ee8bb62ba3)
+is included in `93dfe5d9084dc8cc283e5f77ae9125e83d1a0d4e`. Its
+[CI run](https://github.com/mmisik/cqrs-es-flow/actions/runs/50061272201) passed lint, Rust 1.88
+and PostgreSQL 13–17. The dependency check failed. Record the full revision and link to
+the green run here after publishing the dependency fix.
+
+- `cargo deny --locked check` (cargo-deny 0.22.3) passed advisories, bans, licenses and sources
+  with Serde 1.0.230 and serde_json 1.0.157. No policy exceptions were added.
+- A standalone consumer using the [local dependency setup](../../crates/postgres-es-flow/README.md#opt-in-aggregate-snapshots-snapshot-feature)
+  copied only `Cargo.toml` and `crates/` into `flow/`. `cargo check` passed with a derived
+  `Snapshot` and the PostgreSQL `SNAPSHOTS_DDL` import.
+- `cargo run --locked -p postgres-es-flow --all-features --example snapshots` passed on
+  PostgreSQL 16.11, including replacement at sequence 6, discard and an event-only append.
+- On Windows with Rust 1.98.0, `cargo fmt --all --check`,
+  `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` and
+  `cargo doc --locked --workspace --no-deps --all-features` (`RUSTDOCFLAGS=-D warnings`) passed.
+  `cargo +1.88.0 check --locked --workspace --all-features` passed at the MSRV.
+- `cargo test --locked -p postgres-es-flow` on PostgreSQL 16.11 passed 277 tests with default
+  features, including 5 doctests. Two doctests were ignored. Use LF line endings for both
+  migration scripts to preserve the published checksums on Windows.
+- The UPDATE guard test now inserts the event before its snapshot and checks the deletion
+  using transaction-local scan counters. This excludes fixture scans and confirms the UPDATE
+  itself invalidates one row. All five tests in `snapshot_schema_and_plans` passed on
+  PostgreSQL 13.23 and 16.11 after this change.
+- With `DATABASE_URL` set to each disposable PostgreSQL instance, the local matrix ran
+  `cargo test --locked --workspace --all-features --no-fail-fast` on 13.23, 14.25, 15.20,
+  16.11 and 17.11. Each passed 636 tests with zero failures and 11 ignored doctests.
+  Each run included 311 `postgres-es-flow` unit and integration tests, 19 checkout tests
+  and 17 snapshot crate tests. The 44 PostgreSQL snapshot tests comprised 5 baseline,
+  1 benchmark, 5 schema and query-plan, and 33 adapter tests. The 16.11 full run preceded
+  the UPDATE test correction, so its five schema and plan tests were rerun separately.
+
+### Original implementation measurements
+
+- **Working tree base revision:** `8d1dd213feafc5970add878cd9437a852cd2c29d` before the snapshot commit.
 - **Versions:** `rustc 1.96.0 (ac68faa20 2026-05-25)`, `cqrs-es 0.5.0`, `postgres-es 0.5.0`, `sqlx 0.8.6`, PostgreSQL `16` (`postgres:16-alpine`).
 - **Commands & test counts:**
   - `cargo fmt --all --check` — passed.
@@ -200,7 +236,6 @@ Observed against `cqrs-es 0.5.0`, `postgres-es 0.5.0`, `sqlx 0.8.6`, PostgreSQL 
   - `DATABASE_URL=postgres://flow:flow@localhost:5432/flow cargo test -p postgres-es-flow` (default features, `--target-dir target/default-features-check`) — `269` unit/integration tests + `5` doctests (`274` total) passed, `0` failed, `2` ignored doctests.
   - `DATABASE_URL=postgres://flow:flow@localhost:5432/flow cargo run -p postgres-es-flow --all-features --example snapshots` — passed.
   - Offline throwaway consumer build (`Cargo.toml`, `Cargo.lock`, and `crates/` copied to `/tmp`): `cargo check --offline` — passed.
-  - Remaining for 5.8 completion: MSRV `1.88` toolchain check, `cargo-deny`, multi-version Postgres matrix (`13`–`17`) in GitHub Actions CI, and recording the committed immutable revision.
 - **Benchmark results (`snapshot_bench` on local Docker PostgreSQL 16; logical JSON payload vs. envelope-encoded JSON bytes reported separately from physical `pg_total_relation_size` bytes):**
   - Fixed-size aggregate (1,000 single-event commands from empty state, plus 4-worker contention check):
     - `event_only`: `1000` events, `0` snapshots, `499500` replayed (`max 999`), `0` payload / `0` encoded bytes, physical `events` `212992` B / `aggregate_snapshots` `16384` B, `4268.0` ms (`p50 4202` µs, `p95 7458` µs), `83` contention conflicts.

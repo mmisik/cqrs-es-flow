@@ -431,90 +431,51 @@ async fn update_guard_invalidates_via_primary_key_index_on_100k_snapshots(pool: 
         .await
         .unwrap();
 
-    // Populate 100,001 snapshot rows, flush stats, and reset counters on one connection so
-    // background/pooled connections do not skew `pg_stat_user_tables` after reset.
-    let mut conn = pool.acquire().await.unwrap().detach();
+    // Insert the event first. The INSERT guard would otherwise remove the snapshot
+    // before the UPDATE under test could invalidate it.
+    sqlx::query(
+        "INSERT INTO events (aggregate_type, aggregate_id, sequence, event_type, event_version, payload, metadata)
+         VALUES ('Counter', 'snap-000042', 1, 'Incremented', '1.0', '{\"Incremented\":{\"delta\":1}}'::json, '{}'::json)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO aggregate_snapshots (aggregate_type, aggregate_id, last_sequence, schema_version, state)
          SELECT 'Counter', 'snap-' || lpad(g::text, 6, '0'), 1, 1, '{\"total\":1}'::jsonb
            FROM generate_series(0, 100000) AS g",
     )
-    .execute(&mut conn)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO events (aggregate_type, aggregate_id, sequence, event_type, event_version, payload, metadata)
-         VALUES ('Counter', 'snap-000042', 1, 'Incremented', '1.0', '{\"Incremented\":{\"delta\":1}}'::json, '{}'::json)",
-    )
-    .execute(&mut conn)
+    .execute(&pool)
     .await
     .unwrap();
     sqlx::query("VACUUM ANALYZE aggregate_snapshots")
-        .execute(&mut conn)
+        .execute(&pool)
         .await
         .unwrap();
 
-    let has_flush: bool =
-        sqlx::query_scalar("SELECT to_regprocedure('pg_stat_force_next_flush()') IS NOT NULL")
-            .fetch_one(&mut conn)
-            .await
-            .unwrap();
-    if has_flush {
-        sqlx::query("SELECT pg_stat_force_next_flush()")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-    }
-    sqlx::query("SELECT pg_stat_reset_single_table_counters('aggregate_snapshots'::regclass)")
-        .execute(&mut conn)
-        .await
-        .unwrap();
-
+    let mut tx = pool.begin().await.unwrap();
     sqlx::query(
         "UPDATE events
             SET payload = '{\"Incremented\":{\"delta\":0}}'::json
           WHERE aggregate_type = 'Counter' AND aggregate_id = 'snap-000042' AND sequence = 1",
     )
-    .execute(&mut conn)
+    .execute(&mut *tx)
     .await
     .unwrap();
-    if has_flush {
-        sqlx::query("SELECT pg_stat_force_next_flush()")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-    }
-    sqlx::Connection::close(conn).await.unwrap();
-
-    // Confirm PostgreSQL invalidated via the primary-key index with zero sequential scans
-    // (check stats BEFORE running `SELECT count(*) FROM aggregate_snapshots`).
-    let mut seq_scan = 0i64;
-    let mut seq_tup_read = 0i64;
-    let mut idx_scan = 0i64;
-    let mut idx_tup_fetch = 0i64;
-    for _ in 0..40 {
-        sqlx::query("SELECT pg_stat_clear_snapshot()")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
-            "SELECT seq_scan, seq_tup_read, idx_scan, idx_tup_fetch
-               FROM pg_stat_user_tables
+    // Transaction-local statistics exclude fixture scans and avoid waiting for the
+    // cumulative statistics collector on PostgreSQL 13 and 14.
+    let (seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, deleted): (i64, i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_del
+               FROM pg_stat_xact_user_tables
               WHERE relid = 'aggregate_snapshots'::regclass",
         )
-        .fetch_one(&pool)
+        .fetch_one(&mut *tx)
         .await
         .unwrap();
-        seq_scan = row.0.unwrap_or(0);
-        seq_tup_read = row.1.unwrap_or(0);
-        idx_scan = row.2.unwrap_or(0);
-        idx_tup_fetch = row.3.unwrap_or(0);
-        if idx_scan >= 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
+    tx.commit().await.unwrap();
 
+    assert_eq!(deleted, 1, "UPDATE must invalidate the covered snapshot");
     assert_eq!(seq_scan, 0, "expected 0 seq_scan, got {seq_scan}");
     assert_eq!(
         seq_tup_read, 0,
