@@ -140,9 +140,14 @@ impl StepCtx {
 
     /// Like [`command_id`](Self::command_id) for the `n`-th command of a step sending several.
     pub fn command_id_for(&self, n: u32) -> Uuid {
+        Self::transition_command_id(self.instance_id, self.transition, n)
+    }
+
+    /// Reconstruct the same command identity inside a fenced decision transaction.
+    pub fn transition_command_id(instance: Uuid, transition: u64, n: u32) -> Uuid {
         let mut name = Vec::with_capacity(28);
-        name.extend_from_slice(self.instance_id.as_bytes());
-        name.extend_from_slice(&self.transition.to_be_bytes());
+        name.extend_from_slice(instance.as_bytes());
+        name.extend_from_slice(&transition.to_be_bytes());
         name.extend_from_slice(&n.to_be_bytes());
         Uuid::new_v5(&WORKFLOW_ID_NAMESPACE, &name)
     }

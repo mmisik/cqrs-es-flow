@@ -218,6 +218,14 @@ impl WorkflowRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum NextRun {
+    /// Persist the outgoing intent and schedule the next timer atomically.
+    #[non_exhaustive]
+    Remote {
+        /// Durable intent.
+        command: Box<crate::workflow::RemoteCommand>,
+        /// When to check the reply.
+        check_at: DateTime<Utc>,
+    },
     /// Right away (`Next::go`), woken with `Continued`.
     Now,
     /// At a time (`Next::sleep`, `Next::until`, `Next::poll`), woken with `Timer`. Build it with

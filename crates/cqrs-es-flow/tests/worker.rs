@@ -1531,3 +1531,52 @@ async fn a_deadline_whose_claims_never_finish_fails_after_the_policy_without_del
         "the owner was not called again"
     );
 }
+
+#[tokio::test]
+async fn unsupported_remote_decision_leaves_the_claim_intact() {
+    use cqrs_es_flow::store::{DueItem, DueRoutes, NextRun, StepRecord};
+    use cqrs_es_flow::workflow::RemoteCommand;
+    let w = World::new();
+    let rt = checkout_worker(&w);
+    w.place("o1").await;
+    rt.run_once().await.unwrap();
+    w.clock.advance(Duration::from_secs(3600));
+    let now = w.clock.now();
+    let items = w
+        .store
+        .claim_due(now, 1, Duration::from_secs(60), &DueRoutes::any())
+        .await
+        .unwrap();
+    let [DueItem::Workflow { claim, .. }] = items.as_slice() else {
+        panic!("{items:?}")
+    };
+    let command = RemoteCommand {
+        source: "gshop/1/o1".into(),
+        target: "gbilling/1/o1".into(),
+        kind: "charge.v1".into(),
+        payload: serde_json::json!(500),
+        expires_at: None,
+        cause: None,
+    };
+    let decision = Next::<CheckoutState>::remote(
+        CheckoutState::WaitPay {
+            order_id: "o1".into(),
+        },
+        command.clone(),
+        now,
+    )
+    .map(std::convert::identity);
+    let record = cqrs_es_flow::worker::next_to_record(decision, now).unwrap();
+    assert!(
+        matches!(&record,StepRecord::Advanced{next:NextRun::Remote{command:c,..},..} if **c==command)
+    );
+    assert!(matches!(
+        w.store.finish_step(*claim, record, now).await,
+        Err(FlowError::Invalid(_))
+    ));
+    w.store
+        .finish_step(*claim, StepRecord::Completed, now)
+        .await
+        .unwrap();
+    assert_eq!(w.only("checkout").meta.status, WorkflowStatus::Completed);
+}

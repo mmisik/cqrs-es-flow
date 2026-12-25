@@ -118,6 +118,7 @@ dependencies = [
  "postgres-es",
  "postgres-es-flow",
  "serde",
+ "serde_json",
  "sqlx",
  "thiserror",
  "tokio",

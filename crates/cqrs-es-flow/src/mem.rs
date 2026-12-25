@@ -892,6 +892,17 @@ fn finish_step(
     if row.claim_token != Some(claim.token) || row.rec.meta.status != WorkflowStatus::Running {
         return Err(FlowError::ClaimLost);
     }
+    if matches!(
+        &record,
+        StepRecord::Advanced {
+            next: NextRun::Remote { .. },
+            ..
+        }
+    ) {
+        return Err(FlowError::Invalid(
+            "remote commands require a durable outbox".into(),
+        ));
+    }
     row.claim_token = None;
     row.claimed_until = None;
     let meta = &mut row.rec.meta;
@@ -926,6 +937,11 @@ fn finish_step(
             let boundary = row.claim_head.take().unwrap_or(LogPosition::START);
             let mut arm: Option<(AwaitSpec, WaitKind)> = None;
             let kind = match next {
+                NextRun::Remote { .. } => {
+                    return Err(FlowError::Invalid(
+                        "remote commands require a durable outbox".into(),
+                    ));
+                }
                 NextRun::Now => {
                     meta.status = WorkflowStatus::Ready;
                     meta.run_at = Some(now);

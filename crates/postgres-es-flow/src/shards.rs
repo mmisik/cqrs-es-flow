@@ -2,6 +2,7 @@
 //! deployment manifest, pinned pools and fresh databases. No failover or moves.
 
 mod combined;
+pub mod messages;
 mod receipt;
 pub use combined::{COMBINED_DDL, Combined, CombinedError, CombinedView, Target};
 pub use receipt::{ShardSent, ShardToken};

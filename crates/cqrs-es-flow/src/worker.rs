@@ -309,6 +309,11 @@ pub fn next_to_record<T: WorkflowState>(
             advanced(state, NextRun::at_hinted(at, hint))
         }
         Transition::Await { state, on, until } => advanced(state, NextRun::Wait { on, until }),
+        Transition::Remote {
+            state,
+            command,
+            check_at,
+        } => advanced(state, NextRun::Remote { command, check_at }),
         Transition::Done => Ok(StepRecord::Completed),
         Transition::Fail(error) => Ok(StepRecord::Failed { error }),
     }

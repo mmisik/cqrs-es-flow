@@ -370,7 +370,7 @@ pub(crate) async fn finish_step(
         matched_to = lock_waits_checkpoint(&mut tx).await?;
     }
     let row = sqlx::query(
-        "SELECT status, claim_token, step, transitions, claim_snapshot::text AS snap,
+        "SELECT status, claim_token, saga, step, transitions, claim_snapshot::text AS snap,
                 state, compensating, polls, clock_timestamp() AS db_now
            FROM flow_sagas WHERE id = $1 FOR UPDATE",
     )
@@ -415,6 +415,21 @@ pub(crate) async fn finish_step(
                 && old_state == state;
             let polls = if quiet { polls.saturating_add(1) } else { 0 };
             let (kind, status, run_at, wake, arm) = match next {
+                NextRun::Remote {
+                    command, check_at, ..
+                } => {
+                    let transition: i64 = row.try_get("transitions").map_err(storage)?;
+                    crate::shards::messages::enqueue(
+                        &mut tx,
+                        id,
+                        transition,
+                        row.try_get("saga").map_err(storage)?,
+                        &from_step,
+                        *command,
+                    )
+                    .await?;
+                    ("remote", "ready", Some(check_at), Wake::Timer, None)
+                }
                 NextRun::Now => ("now", "ready", Some(t), Wake::Continued, None),
                 NextRun::At { at, wake_on, .. } => (
                     "timer",

@@ -32,7 +32,7 @@ use serde_json::Value;
 pub(crate) use ctx::DEFAULT_CORRELATION_KEY;
 pub use ctx::{NthCommand, StepCtx, WORKFLOW_ID_NAMESPACE};
 pub use graph::{StepNode, WorkflowGraph};
-pub use next::{AwaitSpec, Awaits, Next, Sleeps, Transition};
+pub use next::{AwaitSpec, Awaits, Next, RemoteCommand, Sleeps, Transition};
 pub use starter::{Start, StarterEventHandler, WorkflowStarter};
 pub use state::{State, dispatch};
 pub use wake::{Awaiting, FromWake, Ticked, Wake};

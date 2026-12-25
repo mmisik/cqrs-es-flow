@@ -31,6 +31,7 @@ pub mod domain;
 pub mod mem;
 pub mod pg;
 pub mod projection;
+pub mod split;
 pub mod workflow;
 
 // The READMEs that need the whole workspace (macros, backend, application code) are compiled as

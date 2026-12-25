@@ -4,6 +4,24 @@ use chrono::{DateTime, Utc};
 use cqrs_es::Aggregate;
 use serde::{Deserialize, Serialize};
 
+/// One durable command between fixed owners. The store supplies the message
+/// ID from the workflow instance and transition (StepCtx::command_id).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteCommand {
+    /// Scoped aggregate ID on the workflow's home primary.
+    pub source: String,
+    /// Scoped aggregate ID on the receiving primary.
+    pub target: String,
+    /// Versioned command name agreed by sender and receiver.
+    pub kind: String,
+    /// Application data. Keep secrets out of retained messages.
+    pub payload: serde_json::Value,
+    /// Last admission time at the receiver. None for indefinite recovery work.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Earlier message this command compensates, if any.
+    pub cause: Option<uuid::Uuid>,
+}
+
 /// Marker: a state that may be entered with a timer (`Next::sleep`, `Next::until`, `Next::poll`).
 ///
 /// A polling state is entered by its own timer, so it carries this marker too: `Next::poll`
@@ -65,6 +83,16 @@ pub enum Transition<T> {
         on: AwaitSpec,
         /// Optional expiry; the step then receives `WaitExpired`.
         until: Option<DateTime<Utc>>,
+    },
+    /// Commit an outgoing command and schedule a reply check.
+    #[non_exhaustive]
+    Remote {
+        /// State holding the expected message ID.
+        state: T,
+        /// Intent to persist.
+        command: Box<RemoteCommand>,
+        /// First time to poll for the outcome.
+        check_at: DateTime<Utc>,
     },
     /// The instance completed.
     Done,
@@ -154,6 +182,23 @@ impl<T> Next<T> {
         }
     }
 
+    /// Save a remote command atomically with the transition to a timer.
+    /// Keep ctx.command_id() in the next state for reply correlation.
+    /// Requires a store with durable messaging enabled.
+    pub fn remote<S: Into<T> + Sleeps>(
+        state: S,
+        command: RemoteCommand,
+        check_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            transition: Transition::Remote {
+                state: state.into(),
+                command: Box::new(command),
+                check_at,
+            },
+        }
+    }
+
     /// Complete the instance.
     pub fn done() -> Self {
         Self {
@@ -201,6 +246,15 @@ impl<T> Next<T> {
                 on,
                 until,
             },
+            Transition::Remote {
+                state,
+                command,
+                check_at,
+            } => Transition::Remote {
+                state: f(state),
+                command,
+                check_at,
+            },
             Transition::Done => Transition::Done,
             Transition::Fail(r) => Transition::Fail(r),
         };
@@ -213,6 +267,7 @@ impl<T> Next<T> {
             Transition::Go(s) => Some(s),
             Transition::Sleep { state, .. }
             | Transition::Until { state, .. }
+            | Transition::Remote { state, .. }
             | Transition::Await { state, .. } => Some(state),
             Transition::Done | Transition::Fail(_) => None,
         }

@@ -333,6 +333,7 @@ impl<T: WorkflowState> Then<T> {
                 Transition::Await { state, on, until } => {
                     format!("await {} on {on:?} until {until:?}", state.step())
                 }
+                Transition::Remote { state, .. } => format!("remote {}", state.step()),
                 Transition::Done => "done".to_owned(),
                 Transition::Fail(r) => format!("fail: {r}"),
             },
