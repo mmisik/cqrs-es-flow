@@ -242,6 +242,7 @@ macro_rules! conformance_tests {
                 newest_event_of_the_aggregate,
                 at_or_after_every_event_of_the_command,
                 checkpoint_reaches_the_token,
+                parked_coverage_is_target_specific,
                 wait_on_a_parked_source_fails_fast,
                 write_position_is_the_writes_own,
             }

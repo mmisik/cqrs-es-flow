@@ -459,8 +459,13 @@ impl QueryHandler<GetTally> for Forbidden {
 }
 
 async fn failed_read(pool: &PgPool, target: LogPosition) -> WaitError {
+    // The fixture holds progress fixed until this call returns. Observe it
+    // once so a second poll racing the deadline cannot mask the diagnosis.
+    let budget = Duration::from_secs(1);
     let reads = QueryHandle::new(Forbidden).with_consistency(
-        Consistency::new(Arc::new(store(pool))).with_timeout(Duration::from_millis(300)),
+        Consistency::new(Arc::new(store(pool)))
+            .with_timeout(budget)
+            .with_poll(budget, budget),
     );
     let Err(QueryError::Wait(error)) = reads
         .ask_after(GetTally(String::new()), ConsistencyToken::new(target))
@@ -527,9 +532,11 @@ async fn wait_needs_every_partition_including_filtered_and_empty_ones(pool: PgPo
             head
         );
     }
+    let error = failed_read(&pool, head).await;
     assert!(
-        matches!(failed_read(&pool, head).await, WaitError::Timeout { behind, .. }
-            if behind == [("tally", LogPosition::START)])
+        matches!(&error, WaitError::Timeout { behind, .. }
+            if behind.as_slice() == [("tally", LogPosition::START)]),
+        "{error:?}"
     );
     assert_eq!(
         db.sample_worker_metrics("tally", Utc::now())

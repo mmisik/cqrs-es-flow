@@ -158,6 +158,50 @@ pub async fn checkpoint_reaches_the_token<H: Harness>(h: &H) {
         .expect("wait after the checkpoint passed the token");
 }
 
+/// Every required source must cover the target. Parking on a later event
+/// leaves earlier committed coverage valid even when another source is ahead.
+pub async fn parked_coverage_is_target_specific<H: Harness>(h: &H) {
+    const FAST: &str = "conformance.fast";
+    const SLOW: &str = "conformance.slow";
+    let consistency = Consistency::new(Arc::new(h.store().clone()));
+    let sources = Sources::new().named(FAST).named(SLOW);
+    append(h, "a", 1).await;
+    let first = consistency
+        .token_for(Counter::TYPE, "a")
+        .await
+        .expect("lookup")
+        .expect("first");
+    append(h, "a", 1).await;
+    let second = consistency
+        .token_for(Counter::TYPE, "a")
+        .await
+        .expect("lookup")
+        .expect("second");
+    for (name, limit, target) in [(FAST, 2, second), (SLOW, 1, first)] {
+        let mut tx = begin(h, name).await;
+        let batch = tx.read_batch(limit).await.expect("read");
+        assert_eq!(batch.last().expect("event").position, target.position());
+        tx.advance(target.position()).await.expect("advance");
+        tx.commit().await.expect("commit");
+    }
+    h.store()
+        .record_subscription_failure(
+            SLOW,
+            first.position(),
+            failure("second event", now(h), 1, false),
+        )
+        .await
+        .expect("park");
+    consistency
+        .wait(&sources, first)
+        .await
+        .expect("both covered");
+    assert!(matches!(
+        consistency.wait(&sources, second).await,
+        Err(WaitError::SourceParked { name: SLOW, .. })
+    ));
+}
+
 /// A source parked on a failing event fails the wait with `SourceParked`, well before the
 /// timeout (I12).
 pub async fn wait_on_a_parked_source_fails_fast<H: Harness>(h: &H) {
