@@ -69,7 +69,8 @@ pub(crate) async fn spawn_workflow(
     Ok(inserted)
 }
 
-/// Upserts a deadline by stable id, bumping the generation on reschedule.
+/// Upsert by logical key. Retain the original UUID across ownership moves
+/// because retry command IDs depend on it. Bump generation on reschedule.
 ///
 /// A reschedule resets the attempts and the delivery round, replaces `due_at`/`run_at`/payload,
 /// and keeps the claim token so a worker still delivering the old generation lands in a recorded
@@ -80,11 +81,11 @@ pub(crate) async fn schedule_deadline(
     now: DateTime<Utc>,
 ) -> Result<ScheduledDeadline, FlowError> {
     let id = req.key.stable_id();
-    let generation: i64 = sqlx::query(
+    let (id, generation): (uuid::Uuid, i64) = sqlx::query_as(
         "INSERT INTO flow_deadlines (id, kind, owner_type, owner_id, slot, generation, due_at,
                                      run_at, payload, status, attempts, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, 1, $6, $6, $7, 'scheduled', 0, $8, $8)
-         ON CONFLICT (id) DO UPDATE
+         ON CONFLICT (kind,owner_type,owner_id,slot) DO UPDATE
             SET generation = flow_deadlines.generation + 1,
                 round = 0,
                 due_at = EXCLUDED.due_at,
@@ -95,7 +96,7 @@ pub(crate) async fn schedule_deadline(
                 last_error = NULL,
                 claimed_until = NULL,
                 updated_at = EXCLUDED.updated_at
-         RETURNING generation",
+         RETURNING id,generation",
     )
     .bind(id)
     .bind(&req.key.kind)
@@ -107,8 +108,6 @@ pub(crate) async fn schedule_deadline(
     .bind(now)
     .fetch_one(&mut *conn)
     .await
-    .map_err(storage)?
-    .try_get(0)
     .map_err(storage)?;
     history(
         conn,
@@ -131,22 +130,13 @@ pub(crate) async fn cancel_deadline(
     key: RawDeadlineKey,
     now: DateTime<Utc>,
 ) -> Result<bool, FlowError> {
-    let id = key.stable_id();
-    let cancelled: Option<i64> = sqlx::query(
-        "UPDATE flow_deadlines
-            SET status = 'cancelled', claim_token = NULL, claimed_until = NULL, updated_at = $2
-          WHERE id = $1 AND status IN ('scheduled', 'delivering')
-          RETURNING generation",
-    )
-    .bind(id)
-    .bind(now)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(storage)?
-    .map(|r| r.try_get(0))
-    .transpose()
-    .map_err(storage)?;
-    let Some(generation) = cancelled else {
+    let cancelled: Option<(uuid::Uuid,i64)> = sqlx::query_as(
+        "UPDATE flow_deadlines SET status='cancelled', claim_token=NULL, claimed_until=NULL, updated_at=$5
+         WHERE (kind,owner_type,owner_id,slot)=($1,$2,$3,$4)
+           AND status IN ('scheduled','delivering') RETURNING id,generation")
+        .bind(key.kind).bind(key.owner_type).bind(key.owner_id).bind(key.slot).bind(now)
+        .fetch_optional(&mut *conn).await.map_err(storage)?;
+    let Some((id, generation)) = cancelled else {
         return Ok(false);
     };
     history(

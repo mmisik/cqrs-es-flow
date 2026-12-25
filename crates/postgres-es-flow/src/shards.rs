@@ -1,6 +1,8 @@
 //! Fixed placement on independent primaries. Use only with a trusted, complete
-//! deployment manifest, pinned pools and fresh databases. Routing never initiates a move or failover.
+//! deployment manifest, pinned pools and fresh databases. See [authority] for
+//! dedicated writer fencing. Routing never initiates a move or failover.
 
+pub mod authority;
 mod combined;
 mod operations;
 pub use operations::{HistoryCursor, ScopedInstance};

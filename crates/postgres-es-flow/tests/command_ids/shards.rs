@@ -7,6 +7,9 @@ use postgres_es_flow::snapshot::{SNAPSHOTS_DDL, pg_snapshot_cqrs};
 use sqlx::postgres::PgPoolOptions;
 use std::{collections::BTreeMap, time::Instant};
 
+#[path = "shards/authority_drill.rs"]
+mod authority_drill;
+
 impl Snapshot for Order {
     const EVERY: std::num::NonZeroU64 = std::num::NonZeroU64::MIN;
 }
