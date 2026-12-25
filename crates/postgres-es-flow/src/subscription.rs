@@ -879,11 +879,9 @@ pub(crate) const LATEST_POSITION_SQL: &str =
 
 /// The query behind `write_position`: the newest `flow_log` event of one write (`$3`, the
 /// `flow.write_id` metadata value), walking the aggregate's events newest first on the same index.
-/// Only when there is none does it ask `flow_check_write_receipt`, which raises
-/// `FLW04` if a captured events table does hold an event of that write: the write's receipt is
-/// missing from the log, as opposed to a command that emitted no events.
+/// Check the entire write even if some of its events reached the log.
 pub(crate) const WRITE_POSITION_SQL: &str = "SELECT h.tx::text AS tx, h.position,
-            CASE WHEN h.position IS NULL THEN flow_check_write_receipt($1, $2, $3) END AS checked
+            flow_check_write_receipt($1, $2, $3) AS checked
        FROM (SELECT 1) AS one
        LEFT JOIN LATERAL (SELECT l.tx, l.position
                             FROM flow_log l

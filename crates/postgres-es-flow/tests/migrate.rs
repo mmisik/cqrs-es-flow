@@ -382,7 +382,7 @@ fn the_hidden_sqlx_migrator_matches_the_public_scripts() {
 const PINNED: &[(i64, &str, &str)] = &[(
     1,
     "initial",
-    "b7890ff3d9cb74dd78fd3529a8485d01ded74d02098297bcbb00c20ea779c713",
+    "8b97e6726155744502e1ff7d399a3408b60ca0f772f8af89cba81608847b3ab0",
 )];
 
 const FROZEN: &str = "A database stores the checksum it applied, and `migrate` refuses to \

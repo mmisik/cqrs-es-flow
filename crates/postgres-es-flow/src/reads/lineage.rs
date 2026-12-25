@@ -103,7 +103,7 @@ impl Issued {
         }
         let sent = handle.send_to_with_id(id, command, command_id).await?;
         let mut tx = primary_snapshot(pool, generation).await.map_err(error)?;
-        let issued = Self::capture_on(&mut tx, generation, sent)
+        let issued = Self::capture_on(&mut tx, generation, sent, command_id)
             .await
             .map_err(error)?;
         tx.commit().await.map_err(ReadError::from).map_err(error)?;
@@ -114,8 +114,21 @@ impl Issued {
         conn: &mut PgConnection,
         generation: Uuid,
         sent: Sent,
+        command_id: Uuid,
     ) -> Result<Self, ReadError> {
         let write = sent.write_id.ok_or(ReadError::Unproven)?;
+        let (key, id) = match sent.executed {
+            Executed::Applied => ("flow.write_id", write),
+            Executed::Duplicate => ("flow.command_id", command_id),
+            _ => return Err(ReadError::Unproven),
+        };
+        sqlx::query("SELECT flow_check_write_receipt($1,$2,$3,$4)")
+            .bind(sent.aggregate_type)
+            .bind(&sent.aggregate_id)
+            .bind(id.to_string())
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
         let duplicate = sent.executed == Executed::Duplicate;
         // A duplicate targets the aggregate head. For a fresh send, only
         // this write's final sequence is relevant, even after another append.
@@ -136,13 +149,6 @@ impl Issued {
                 .bind(sent.aggregate_type)
                 .bind(&sent.aggregate_id)
                 .bind(sequence)
-                .execute(&mut *conn)
-                .await?;
-        } else if row.is_none() {
-            sqlx::query("SELECT flow_check_write_receipt($1,$2,$3)")
-                .bind(sent.aggregate_type)
-                .bind(&sent.aggregate_id)
-                .bind(write.to_string())
                 .execute(&mut *conn)
                 .await?;
         }

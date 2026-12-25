@@ -1,7 +1,7 @@
 use super::{Owner, Routed, Router, invalid, valid};
 use crate::reads::{Issued, LineageToken, ReadError, primary_snapshot};
 use cqrs_es::{Aggregate, AggregateError};
-use cqrs_es_flow::{ConsistencyToken, Executed, FlowError, Handle, Sent};
+use cqrs_es_flow::{ConsistencyToken, FlowError, Handle, Sent};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{fmt, str::FromStr};
@@ -51,32 +51,7 @@ impl Origin {
         command_id: Uuid,
     ) -> Result<Issued, ReadError> {
         let mut tx = self.snapshot(pool, history).await?;
-        // A log head alone cannot prove capture of the whole write. A retry
-        // has a new attempt UUID, so find its original events by command ID.
-        let (key, id) = match sent.executed {
-            Executed::Applied => ("flow.write_id", sent.write_id.ok_or(ReadError::Unproven)?),
-            Executed::Duplicate => ("flow.command_id", command_id),
-            _ => return Err(ReadError::Unproven),
-        };
-        let missing: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM public.events e
-             WHERE e.aggregate_type=$1 AND e.aggregate_id=$2 AND e.metadata->>($3::text)=$4
-               AND NOT EXISTS(SELECT FROM public.flow_log l
-                   WHERE (l.aggregate_type,l.aggregate_id,l.sequence)=
-                         (e.aggregate_type,e.aggregate_id,e.sequence)
-                     AND l.metadata->>'flow.write_id'=e.metadata->>'flow.write_id'
-                     AND NOT l.erased))",
-        )
-        .bind(sent.aggregate_type)
-        .bind(&sent.aggregate_id)
-        .bind(key)
-        .bind(id.to_string())
-        .fetch_one(&mut *tx)
-        .await?;
-        if missing {
-            return Err(ReadError::Unproven);
-        }
-        let issued = Issued::capture_on(&mut tx, history, sent).await?;
+        let issued = Issued::capture_on(&mut tx, history, sent, command_id).await?;
         tx.commit().await?;
         Ok(issued)
     }

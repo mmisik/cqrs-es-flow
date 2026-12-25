@@ -607,12 +607,11 @@ BEGIN
 END
 $$;
 
--- For a write that flow_log does not have: raises FLW04 if a captured events table holds an event
--- of that write (its metadata carries flow.write_id = p_write_id): the write committed events
--- that capture missed. No such event anywhere means the command produced none. Also raises when
--- no events table is captured at all. Returns true.
+-- A surviving event does not prove that the entire write was captured.
+-- A retry has a fresh write ID, so check the original events by command ID.
 CREATE OR REPLACE FUNCTION flow_check_write_receipt(p_aggregate_type text, p_aggregate_id text,
-                                                    p_write_id text) RETURNS boolean
+                                                    p_write_id text, p_key text DEFAULT 'flow.write_id')
+    RETURNS boolean
     LANGUAGE plpgsql
     STABLE
     SET search_path FROM CURRENT
@@ -626,9 +625,15 @@ BEGIN
     FOR v_rel IN SELECT flow_captured_tables() LOOP
         v_tables := v_tables + 1;
         -- ->> on the json column itself: a cast to jsonb would fail on a \u0000 escape.
-        EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s WHERE aggregate_type = $1 AND aggregate_id = $2
-                                                       AND metadata ->> ''flow.write_id'' = $3)', v_rel)
-           INTO v_found USING p_aggregate_type, p_aggregate_id, p_write_id;
+        EXECUTE format('SELECT EXISTS (
+            SELECT FROM %s e
+             WHERE e.aggregate_type = $1 AND e.aggregate_id = $2 AND e.metadata ->> $4 = $3
+               AND NOT EXISTS (
+                   SELECT FROM flow_log l
+                    WHERE (l.aggregate_type, l.aggregate_id, l.sequence) = ($1, $2, e.sequence)
+                      AND l.metadata ->> ''flow.write_id'' = e.metadata ->> ''flow.write_id''
+                      AND NOT l.erased))', v_rel)
+           INTO v_found USING p_aggregate_type, p_aggregate_id, p_write_id, p_key;
         IF v_found THEN
             RAISE EXCEPTION USING
                 ERRCODE = 'FLW04',

@@ -42,6 +42,36 @@ impl PgRead for MustNotRun {
 }
 
 #[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn receipts_reject_partial_capture_even_after_a_later_write(pool: PgPool) {
+    use cqrs_es_flow::Consistency;
+    setup(&pool).await;
+    provision(&pool, &pool).await;
+    let router = PgReadRouter::fenced(pool.clone(), pool.clone())
+        .await
+        .unwrap();
+    let h = handle(&pool);
+    let consistency = Consistency::new(Arc::new(PgFlowStore::new(pool.clone())));
+    for missing in [1, 2] {
+        let id = format!("partial-{missing}");
+        let command = Uuid::new_v4();
+        let pair = || CounterCommand::IncrementMany { deltas: vec![1, 2] };
+        let sent = h.send_to_with_id(&id, pair(), command).await.unwrap();
+        sqlx::query("DELETE FROM flow_log WHERE aggregate_id=$1 AND sequence=$2")
+            .bind(&id)
+            .bind(missing)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(consistency.token(&sent).await.is_err());
+        router
+            .send(&h, &id, increment(), Uuid::new_v4())
+            .await
+            .unwrap();
+        assert!(router.send(&h, &id, pair(), command).await.is_err());
+    }
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
 async fn receipts_restore_and_revocation(pool: PgPool) {
     setup(&pool).await;
     // Local fixture only. A real authority must be independent of data recovery.
