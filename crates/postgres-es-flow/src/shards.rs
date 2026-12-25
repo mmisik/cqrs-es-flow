@@ -1,6 +1,11 @@
 //! Fixed placement on independent primaries. Use only with a trusted, complete
 //! deployment manifest, pinned pools and fresh databases. No failover or moves.
 
+mod combined;
+mod receipt;
+pub use combined::{COMBINED_DDL, Combined, CombinedError, CombinedView, Target};
+pub use receipt::{ShardSent, ShardToken};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{CaptureOptions, PgFlowStore, partition_v1};
@@ -19,7 +24,7 @@ pub struct Shard {
 }
 
 /// A fixed placement unit. All related streams must use the same named group.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
 pub enum Owner {
     /// Tenant or domain key.
     Group(String),
@@ -181,10 +186,15 @@ impl Ownership {
             }
         }
         let apps = stores
+            .clone()
             .into_iter()
             .map(|(name, store)| (name, build(store)))
             .collect();
-        Ok(Router { map: self, apps })
+        Ok(Router {
+            map: self,
+            apps,
+            stores,
+        })
     }
 }
 
@@ -196,6 +206,7 @@ fn storage(err: impl std::error::Error + Send + Sync + 'static) -> FlowError {
 pub struct Router<T> {
     map: Ownership,
     apps: BTreeMap<String, T>,
+    stores: BTreeMap<String, PgFlowStore>,
 }
 
 /// Use this application and this exact ID together for one command attempt.
@@ -206,6 +217,7 @@ pub struct Routed<'a, T> {
     pub id: String,
     /// Source placement for this attempt.
     pub placement: &'a Placement,
+    source: &'a Shard,
 }
 
 impl<T> Router<T> {
@@ -256,6 +268,7 @@ impl<T> Router<T> {
         Ok(Routed {
             app: self.apps.get(&placement.shard).ok_or_else(invalid)?,
             id: format!("{}/{generation}/{id}", owner.key()),
+            source: self.map.shards.get(&placement.shard).ok_or_else(invalid)?,
             placement,
         })
     }
@@ -264,6 +277,52 @@ impl<T> Router<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_scope() -> Result<(), FlowError> {
+        let map = Ownership::new(
+            1,
+            vec![Shard {
+                name: "A".into(),
+                system: 11,
+                database: "flow".into(),
+            }],
+            vec![Placement {
+                owner: Owner::Group("one".into()),
+                shard: "A".into(),
+                generation: 3,
+            }],
+        )?;
+        let router: Router<()> = Router {
+            map,
+            stores: BTreeMap::new(),
+            apps: BTreeMap::new(),
+        };
+        let wire = r#"s1:[{"shard":"A","system":11,"database":"flow","owner":{"Group":"one"},"generation":3},"9.1"]"#;
+        let token: ShardToken = wire.parse()?;
+        router.validate(&token)?;
+        assert_eq!(token.to_string(), wire);
+        assert_eq!(token.local().to_string(), "9.1");
+        for bad in [
+            "9.1".into(),
+            wire.replace("s1:", "s2:"),
+            wire.replace("9.1", "0.1"),
+            wire.replace("one", "a/b"),
+            "x".repeat(2049),
+        ] {
+            assert!(bad.parse::<ShardToken>().is_err());
+        }
+        for stale in [
+            wire.replace("11", "12"),
+            wire.replace("flow", "other"),
+            wire.replace("one", "two"),
+            wire.replace('A', "B"),
+            wire.replace('3', "4"),
+        ] {
+            assert!(router.validate(&stale.parse()?).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn fixed_manifest() -> Result<(), FlowError> {
@@ -289,6 +348,7 @@ mod tests {
             let map = Ownership::new(revision, shards, vec![route.clone()])?;
             let router = Router {
                 map,
+                stores: BTreeMap::new(),
                 apps: BTreeMap::from([("A".into(), ())]),
             };
             let target = router.group(revision, "one", 3, "42")?;

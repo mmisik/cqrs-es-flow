@@ -156,34 +156,7 @@ async fn load(router: &Router<App>, two: bool, skew: bool) {
 #[ignore = "benchmarks/shards.py orchestrates two disposable primaries"]
 async fn fixed() {
     let phase = std::env::var("FLOW_PHASE").unwrap();
-    let mut stores = BTreeMap::new();
-    for name in ["A", "B"] {
-        let pool = PgPoolOptions::new()
-            .max_connections(10)
-            .acquire_timeout(Duration::from_secs(3))
-            .connect(&std::env::var(format!("FLOW_URL_{name}")).unwrap())
-            .await
-            .unwrap();
-        if phase == "prepare" {
-            postgres_es_flow::migrate(&pool).await.unwrap();
-            setup(&pool).await;
-            sqlx::query(SNAPSHOTS_DDL).execute(&pool).await.unwrap();
-            assert!(
-                manifest()
-                    .provision(if name == "A" { "B" } else { "A" }, &pool)
-                    .await
-                    .is_err()
-            );
-            manifest().provision(name, &pool).await.unwrap();
-        }
-        stores.insert(
-            name.into(),
-            PgFlowStore::with_options(
-                pool,
-                PgFlowStoreOptions::default().with_use_worker_clock(true),
-            ),
-        );
-    }
+    let stores = stores(&phase).await;
     let router = manifest().connect(stores.clone(), build).await.unwrap();
     let north = router.group(4, "north", 7, "42").unwrap();
     let south = router.group(4, "south", 7, "42").unwrap();
@@ -280,13 +253,52 @@ async fn fixed() {
         .unwrap(),
         0
     );
-    println!("STOP_PRIMARY_A");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), "stopped");
+    stop_a();
     let healthy = router.group(4, "south", 7, "outage").unwrap();
     let (failed, ok) = tokio::join!(north.app.pool.acquire(), place(&healthy));
     assert!(failed.is_err());
     assert_eq!(ok, Executed::Applied);
     drain(healthy.app, &[&healthy.id]).await;
 }
+
+async fn stores(phase: &str) -> BTreeMap<String, PgFlowStore> {
+    let mut stores = BTreeMap::new();
+    for name in ["A", "B"] {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .acquire_timeout(Duration::from_secs(3))
+            .connect(&std::env::var(format!("FLOW_URL_{name}")).unwrap())
+            .await
+            .unwrap();
+        if phase == "prepare" {
+            postgres_es_flow::migrate(&pool).await.unwrap();
+            setup(&pool).await;
+            sqlx::query(SNAPSHOTS_DDL).execute(&pool).await.unwrap();
+            assert!(
+                manifest()
+                    .provision(if name == "A" { "B" } else { "A" }, &pool)
+                    .await
+                    .is_err()
+            );
+            manifest().provision(name, &pool).await.unwrap();
+        }
+        stores.insert(
+            name.into(),
+            PgFlowStore::with_options(
+                pool,
+                PgFlowStoreOptions::default().with_use_worker_clock(true),
+            ),
+        );
+    }
+    stores
+}
+
+fn stop_a() {
+    println!("STOP_PRIMARY_A");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "stopped");
+}
+
+#[path = "combined.rs"]
+mod combined;
