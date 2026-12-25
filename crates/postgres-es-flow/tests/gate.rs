@@ -10,6 +10,8 @@
 )]
 
 mod common;
+#[path = "common/workload.rs"]
+mod workload;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -79,11 +81,15 @@ fn spawn_writers(
                     };
                     let sleep =
                         (rng.u8(0..100) < 3).then(|| Duration::from_millis(rng.u64(20..120)));
-                    loop {
+                    for attempt in 1..=64 {
                         match append(&pool, "Gate", &agg, count, sleep).await {
                             Ok(()) => break,
                             Err(e) if is_conflict(&e) => {
                                 stats.conflicts.fetch_add(1, Ordering::Relaxed);
+                                assert!(
+                                    attempt < 64,
+                                    "writer {w} exhausted 64 attempts on {agg}: {e}"
+                                );
                                 tokio::task::yield_now().await;
                             }
                             Err(e) => panic!("writer {w}: {e}"),
@@ -239,4 +245,24 @@ async fn gate_16_writers_10k_events_two_workers_exactly_once(pool: PgPool) {
     let pool = big_pool(&pool).await;
     setup(&pool).await;
     run_gate(pool, 10_000).await;
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn seeded_uniform(pool: PgPool) {
+    run_seeded(pool, workload::Traffic::Uniform).await;
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn seeded_skewed(pool: PgPool) {
+    run_seeded(pool, workload::Traffic::Skewed).await;
+}
+
+async fn run_seeded(pool: PgPool, traffic: workload::Traffic) {
+    setup(&pool).await;
+    workload::run(&pool, traffic, || {
+        cqrs_es::persist::PersistedEventStore::new_event_store(
+            postgres_es::PostgresEventRepository::new(pool.clone()),
+        )
+    })
+    .await;
 }

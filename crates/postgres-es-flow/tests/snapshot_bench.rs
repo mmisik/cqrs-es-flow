@@ -10,6 +10,8 @@
 )]
 
 mod common;
+#[path = "common/workload.rs"]
+mod workload;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -535,4 +537,29 @@ async fn benchmark_event_only_vs_interval_1_and_100(pool: PgPool) {
             r.conflicts
         );
     }
+}
+
+impl Snapshot for common::snapshot_fixture::DeterministicCounter {
+    const EVERY: std::num::NonZeroU64 = std::num::NonZeroU64::new(100).unwrap();
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn seeded_uniform(pool: PgPool) {
+    run_seeded(pool, workload::Traffic::Uniform).await;
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn seeded_skewed(pool: PgPool) {
+    run_seeded(pool, workload::Traffic::Skewed).await;
+}
+
+async fn run_seeded(pool: PgPool, traffic: workload::Traffic) {
+    setup(&pool).await;
+    sqlx::query(SNAPSHOTS_DDL).execute(&pool).await.unwrap();
+    workload::run(&pool, traffic, || pg_snapshot_store(pool.clone())).await;
+    let persisted: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM aggregate_snapshots)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(persisted, "the trace must cross the snapshot threshold");
 }

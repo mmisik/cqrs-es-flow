@@ -1233,3 +1233,61 @@ async fn a_deadline_whose_claims_never_finish_fails_after_the_policy_without_del
         "the owner was not called again"
     );
 }
+
+/// Design 0004, 6.1. Mix correlated wakes and expirations in one worker batch.
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn seeded_checkout_waits_and_deadlines(pool: PgPool) {
+    use cqrs_es_flow::store::DeadlineStatus;
+
+    let w = World::new(pool).await;
+    let rt = w
+        .builder()
+        .workflow(checkout(&w))
+        .starter(CheckoutStarter)
+        .event_handler(OfferEventHandler)
+        .deadline_owner(ScriptedOwner::new(Reply::Applied))
+        .build()
+        .unwrap();
+    let mut ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    fastrand::Rng::with_seed(0x5eed).shuffle(&mut ids);
+    for id in ids {
+        w.place(id).await;
+    }
+    w.tick(&rt).await.unwrap();
+    let waiting = w.instances("checkout").await;
+    assert_eq!(waiting.len(), ids.len());
+    assert!(
+        waiting
+            .iter()
+            .all(|i| i.meta.status == WorkflowStatus::Waiting)
+    );
+
+    for id in &ids[..4] {
+        w.payments
+            .execute(&format!("pay-{id}"), Capture(10))
+            .await
+            .unwrap();
+    }
+    w.tick(&rt).await.unwrap();
+    w.clock.advance(Duration::from_secs(30 * 60));
+    w.tick(&rt).await.unwrap();
+    // Read the outcomes before advancing past the original offer deadlines.
+    w.tick(&rt).await.unwrap();
+    for (index, id) in ids.iter().enumerate() {
+        let outcome = if index < 4 { "Confirmed" } else { "Cancelled" };
+        assert_eq!(w.order_events(id).await, ["Placed", outcome]);
+    }
+    w.clock.advance(Duration::from_secs(30 * 60));
+    assert_eq!(w.tick(&rt).await.unwrap().deliveries, 0);
+    // Cancellation rescheduled the unpaid offers for three hours after timeout.
+    w.clock.advance(Duration::from_secs(150 * 60));
+    assert_eq!(w.tick(&rt).await.unwrap().deliveries, 4);
+    assert_eq!(w.tick(&rt).await.unwrap().deliveries, 0);
+    for id in &ids[4..] {
+        let deadline = w.store.deadline(offer_key(id).id()).await.unwrap().unwrap();
+        assert_eq!(
+            (deadline.generation, deadline.status),
+            (2, DeadlineStatus::Delivered)
+        );
+    }
+}
