@@ -37,6 +37,12 @@ pub enum SchemaDrift {
     /// A partition index, progress row or ownership column is missing.
     #[error("partition delivery schema is missing or incomplete")]
     PartitionDelivery,
+    /// Unsupported partition key, incomplete tree, unsafe leaf privileges or capture drift.
+    #[error("invalid stream partition layout")]
+    StreamPartitions,
+    /// The log must retain both global unique keys on an ordinary table.
+    #[error("partitioned flow log is unsupported")]
+    PartitionedLog,
     /// The events relation is absent.
     #[error("events table is missing")]
     EventsTableMissing {
@@ -319,6 +325,12 @@ async fn verify_in_transaction(
     if !observed.events_table_exists {
         return Err(SchemaDrift::EventsTableMissing { table });
     }
+    if !stream_layout(conn, events_table, true)
+        .await
+        .map_err(SchemaDrift::Storage)?
+    {
+        return Err(SchemaDrift::StreamPartitions);
+    }
     if !observed.helper_exists {
         return Err(SchemaDrift::Storage(sqlx::Error::Protocol(
             "capture inspection unavailable".into(),
@@ -353,6 +365,16 @@ async fn verify_in_transaction(
     if observed.truncate_trigger != Some(true) {
         return Err(SchemaDrift::TruncateTriggerMissing { table });
     }
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM pg_class WHERE oid=to_regclass('flow_log')
+            AND (relkind='p' OR relispartition))",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(SchemaDrift::Storage)?
+    {
+        return Err(SchemaDrift::PartitionedLog);
+    }
     if !observed.restore_guard {
         return Err(SchemaDrift::RestoreGuardMissing);
     }
@@ -360,6 +382,26 @@ async fn verify_in_transaction(
         return Err(SchemaDrift::NotRegistered { table });
     }
     Ok(())
+}
+
+/// Ordinary roots keep their existing checks. For hash roots require a flat,
+/// complete set of equal-modulus leaves. PostgreSQL excludes overlapping
+/// bounds, so counting distinct attached leaves proves full coverage.
+/// Statement triggers only run via the parent. Reject independent leaf
+/// write privileges, including column grants, and check row trigger clones.
+pub(crate) async fn stream_layout(
+    conn: &mut PgConnection,
+    table: &str,
+    events: bool,
+) -> Result<bool, sqlx::Error> {
+    let (schema, name) = parse_table_name(table)
+        .map_err(|_| sqlx::Error::Protocol("invalid stream table".into()))?;
+    sqlx::query_scalar(include_str!("stream_layout.sql"))
+        .bind(schema)
+        .bind(name)
+        .bind(events)
+        .fetch_one(conn)
+        .await
 }
 
 #[cfg(test)]

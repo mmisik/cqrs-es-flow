@@ -166,6 +166,9 @@ fn normalize_table_name(name: &str) -> Result<String, FlowError> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SnapshotSchemaDrift {
+    /// Unsupported or incomplete partition tree, or unsafe leaf privileges.
+    #[error("invalid snapshot partition layout")]
+    StreamPartitions,
     /// The snapshot table does not exist in the target schema.
     #[error("snapshot table `{table}` is missing")]
     TableMissing {
@@ -427,6 +430,13 @@ pub async fn verify_snapshot_table(pool: &PgPool, table: &str) -> Result<(), Sna
     let observed = inspect_snapshot_table(&mut tx, table)
         .await
         .map_err(SnapshotSchemaDrift::Storage)?;
+    if observed.table_exists
+        && !crate::verify::stream_layout(&mut tx, table, false)
+            .await
+            .map_err(SnapshotSchemaDrift::Storage)?
+    {
+        return Err(SnapshotSchemaDrift::StreamPartitions);
+    }
     let (_, table_name_check) = parse_table_name(table)
         .map_err(|_| SnapshotSchemaDrift::Storage(sqlx::Error::Protocol("invalid table".into())))?;
     let extra_deferrable = if observed.table_exists {

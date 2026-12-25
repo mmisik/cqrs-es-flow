@@ -235,3 +235,56 @@ drift_test!(
     "DROP FUNCTION flow_partition_v1(text,text,integer)",
     SchemaDrift::ProjectionRouting
 );
+
+#[sqlx::test(migrations = false)]
+async fn hash_capture_and_receipt_checks_need_only_parent_access(pool: PgPool) {
+    use sqlx::Executor;
+    migrate(&pool).await.unwrap();
+    pool.execute(
+        format!(
+            "{} PARTITION BY HASH (aggregate_type,aggregate_id);
+        CREATE TABLE part0 PARTITION OF events FOR VALUES WITH (MODULUS 2,REMAINDER 0);
+        CREATE TABLE part1 PARTITION OF events FOR VALUES WITH (MODULUS 2,REMAINDER 1)",
+            common::EVENTS_DDL
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
+    install_capture(&pool, "events", CaptureOptions::default())
+        .await
+        .unwrap();
+    let role = format!("writer_{}", uuid::Uuid::new_v4().simple());
+    let mut tx = pool.begin().await.unwrap();
+    tx.execute(
+        format!(
+            "CREATE ROLE {role};
+        GRANT USAGE ON SCHEMA public TO {role};
+        GRANT SELECT, INSERT ON events, flow_log, flow_commands TO {role};
+        GRANT USAGE ON SEQUENCE flow_log_position_seq TO {role};
+        GRANT SELECT ON flow_capture_tables, flow_checkpoints TO {role};
+        SET LOCAL ROLE {role}"
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
+    common::insert_event(&mut tx, "A", "x", 1).await.unwrap();
+    let captured: bool = sqlx::query_scalar(
+        "SELECT flow_check_capture_of('A','x',1)
+        AND (SELECT count(*) FROM flow_log)=1",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(captured);
+    let error = tx
+        .execute("INSERT INTO part0 DEFAULT VALUES")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("42501")
+    );
+    tx.rollback().await.unwrap();
+}

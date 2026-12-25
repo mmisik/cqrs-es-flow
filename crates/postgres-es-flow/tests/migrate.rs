@@ -412,6 +412,11 @@ const PINNED: &[(i64, &str, &str)] = &[
         "partition_delivery",
         "6de256e28cacf4f94fa62bb3491605979df604aeb869a3abd51233179decc789",
     ),
+    (
+        5,
+        "capture_roots",
+        "048308092bba4c1268beb745629a4749bb7765ec359b3f38be2bff4e53f34838",
+    ),
 ];
 
 const FROZEN: &str = "A database stores the checksum it applied, and `migrate` refuses to \
