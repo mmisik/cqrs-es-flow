@@ -249,7 +249,7 @@ async fn cutover(
 }
 
 #[tokio::test]
-#[ignore = "fresh primaries via benchmarks/shards.py --online-load"]
+#[ignore = "fresh primaries via tests/topology/shards.py --online-load"]
 async fn continuous() {
     let profile = std::env::var("FLOW_PROFILE").unwrap();
     let (seed, rate, hot, bandwidth, quota) = match profile.as_str() {

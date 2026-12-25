@@ -203,7 +203,7 @@ async fn installation() -> (Endpoint, Endpoint, Authority) {
 }
 
 #[tokio::test]
-#[ignore = "requires fresh primaries via benchmarks/shards.py --workflow-moves"]
+#[ignore = "requires fresh primaries via tests/topology/shards.py --workflow-moves"]
 async fn round_trip() {
     let (a, b, op) = installation().await;
     let clock = ManualClock::new(Utc::now());

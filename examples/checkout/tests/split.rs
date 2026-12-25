@@ -1,4 +1,4 @@
-//! Run with python benchmarks/shards.py 16 --checkout on disposable primaries.
+//! Run with python tests/topology/shards.py 16 --checkout on disposable primaries.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "split/qualification.rs"]
 mod qualification;
@@ -63,7 +63,7 @@ impl Receiver for Increment {
 }
 
 #[tokio::test]
-#[ignore = "benchmarks/shards.py restarts each shard between phases"]
+#[ignore = "tests/topology/shards.py restarts each shard between phases"]
 async fn split_checkout() {
     let phase = std::env::var("FLOW_PHASE").unwrap();
     let transfer = matches!(phase.as_str(), "seed" | "traffic" | "resume" | "recover");

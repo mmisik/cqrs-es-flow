@@ -80,7 +80,7 @@ async fn verify_startup(stores: &BTreeMap<String, PgFlowStore>) {
 }
 
 #[tokio::test]
-#[ignore = "benchmarks/shards.py --isolation drops the first commit response"]
+#[ignore = "tests/topology/shards.py --isolation drops the first commit response"]
 async fn retry() {
     let phase = std::env::var("FLOW_PHASE").unwrap();
     let mut stores = stores(&phase).await;

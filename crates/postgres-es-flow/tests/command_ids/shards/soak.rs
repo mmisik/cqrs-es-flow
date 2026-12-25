@@ -1,4 +1,4 @@
-//! Destructive only on the fresh databases provided by benchmarks/phase11.py.
+//! Destructive only on the fresh databases provided by tests/topology/phase11.py.
 use super::*;
 use serde_json::json;
 use std::io::Write;
@@ -243,7 +243,7 @@ async fn move_group(start: Instant, ends: [&Endpoint; 3], g: i64, n: &mut i64) {
 }
 
 #[tokio::test]
-#[ignore = "run only through benchmarks/phase11.py"]
+#[ignore = "run only through tests/topology/phase11.py"]
 async fn combined() {
     let seconds: u64 = std::env::var("FLOW_SECONDS").unwrap().parse().unwrap();
     let (a, mut b, c) = tokio::join!(endpoint("A"), endpoint("B"), endpoint("C"));

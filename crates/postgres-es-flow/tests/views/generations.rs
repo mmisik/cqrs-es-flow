@@ -328,7 +328,7 @@ async fn incompatible<const N: i64>(db: &PgFlowStore, pool: &PgPool, count: i32)
 // The driver compiles the previous application definitions separately.
 // The library and the schema must support definition checks in both builds.
 #[tokio::test]
-#[ignore = "benchmarks/generations.py runs two worker builds and a logical restore"]
+#[ignore = "tests/topology/generations.py runs two worker builds and a logical restore"]
 #[allow(clippy::print_stdout)]
 async fn rollout() {
     let pool = PgPool::connect(&std::env::var("FLOW_GENERATION_URL").unwrap())

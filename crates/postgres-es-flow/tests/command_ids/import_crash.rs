@@ -87,7 +87,7 @@ async fn delayed_import(
 }
 
 #[tokio::test]
-#[ignore = "benchmarks/shards.py --import-crashes expects abrupt process exits"]
+#[ignore = "tests/topology/shards.py --import-crashes expects abrupt process exits"]
 async fn replay() {
     let phase = std::env::var("FLOW_PHASE").unwrap();
     let router = manifest()

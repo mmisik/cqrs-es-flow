@@ -123,7 +123,7 @@ async fn heal(pool: &PgPool) {
 }
 
 #[tokio::test]
-#[ignore = "requires three fresh primaries via benchmarks/shards.py --authority"]
+#[ignore = "requires three fresh primaries via tests/topology/shards.py --authority"]
 async fn partitions() {
     let (a, b, c) = tokio::join!(endpoint("A"), endpoint("B"), endpoint("C"));
     let map = Ownership::new(
@@ -303,13 +303,13 @@ async fn denied(pool: &PgPool, query: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires three fresh primaries via benchmarks/shards.py --stopped"]
+#[ignore = "requires three fresh primaries via tests/topology/shards.py --stopped"]
 async fn stopped() {
     transfer_drill(false).await
 }
 
 #[tokio::test]
-#[ignore = "requires three fresh primaries via benchmarks/shards.py --online"]
+#[ignore = "requires three fresh primaries via tests/topology/shards.py --online"]
 async fn online() {
     transfer_drill(true).await
 }

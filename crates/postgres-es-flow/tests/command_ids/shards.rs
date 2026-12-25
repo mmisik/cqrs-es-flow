@@ -1,4 +1,4 @@
-//! Run only on fresh disposable databases via benchmarks/shards.py.
+//! Run only on fresh disposable databases via tests/topology/shards.py.
 #![allow(clippy::print_stdout)] // Machine-readable results and the outage handshake.
 use super::*;
 use cqrs_es_flow_snapshot::Snapshot;
@@ -121,44 +121,8 @@ async fn drain(app: &App, ids: &[&str]) {
     }
 }
 
-// Fixed concurrency across both topologies, same number of fresh single-event streams.
-async fn load(router: &Router<App>, two: bool, skew: bool) {
-    use futures::{StreamExt, stream};
-    let start = Instant::now();
-    let mut times = stream::iter(0..200)
-        .map(|i| async move {
-            let cold = i % (if skew { 10 } else { 2 }) == 0;
-            let group = match (cold, two) {
-                (false, _) => "north",
-                (true, false) => "west",
-                (true, true) => "south",
-            };
-            let t = Instant::now();
-            let route = router
-                .group(4, group, 7, &format!("load-{two}-{skew}-{i}"))
-                .unwrap();
-            orders(&route.app.pool)
-                .execute(&route.id, OrderCmd::Cancel)
-                .await
-                .unwrap();
-            (cold, t.elapsed().as_micros())
-        })
-        .buffer_unordered(8)
-        .collect::<Vec<_>>()
-        .await;
-    let elapsed = start.elapsed().as_secs_f64();
-    times.sort_unstable_by_key(|x| x.1);
-    let cold: Vec<_> = times.iter().filter(|x| x.0).collect();
-    println!(
-        "LOAD {}",
-        serde_json::json!({"primaries":if two {2} else {1},"skew":skew,
-        "commands":times.len(),"seconds":elapsed,"p99_us":times[197].1,
-        "cold_p99_us":cold[cold.len()-1].1,"b_commands":if two {cold.len()} else {0}})
-    );
-}
-
 #[tokio::test]
-#[ignore = "benchmarks/shards.py orchestrates two disposable primaries"]
+#[ignore = "tests/topology/shards.py orchestrates two disposable primaries"]
 async fn fixed() {
     let phase = std::env::var("FLOW_PHASE").unwrap();
     let stores = stores(&phase).await;
@@ -212,19 +176,6 @@ async fn fixed() {
             .await
             .is_err()
     );
-    if std::env::var_os("FLOW_LOAD").is_some() {
-        for (_, app) in router.applications() {
-            let mut connections = Vec::new();
-            for _ in 0..8 {
-                connections.push(app.pool.acquire().await.unwrap());
-            }
-        }
-        for skew in [false, true] {
-            for two in [false, true] {
-                load(&router, two, skew).await;
-            }
-        }
-    }
     let mut revoke = north.app.pool.begin().await.unwrap();
     sqlx::query("UPDATE flow_owners SET generation=8 WHERE owner='gnorth'")
         .execute(&mut *revoke)

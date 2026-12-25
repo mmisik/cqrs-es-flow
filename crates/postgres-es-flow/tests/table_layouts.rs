@@ -1,4 +1,4 @@
-//! Disposable consumer schema experiment. Run via benchmarks/table_layouts.py.
+//! Disposable consumer schema experiment. Run via tests/topology/table_layouts.py.
 #![cfg(feature = "snapshot")]
 #![allow(clippy::unwrap_used, clippy::print_stdout, missing_docs)]
 
@@ -404,7 +404,7 @@ async fn drift(pool: &PgPool, table: &str) {
 }
 
 #[tokio::test]
-#[ignore = "benchmarks/table_layouts.py provisions an isolated database"]
+#[ignore = "tests/topology/table_layouts.py provisions an isolated database"]
 async fn layout() {
     let pool = PgPool::connect(&std::env::var("LAYOUT_TEST_URL").unwrap())
         .await

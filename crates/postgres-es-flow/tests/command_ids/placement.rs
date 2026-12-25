@@ -215,7 +215,7 @@ async fn exercise(router: &Router<App>, retry: bool) {
 }
 
 #[tokio::test]
-#[ignore = "benchmarks/shards.py --placement orchestrates three disposable primaries"]
+#[ignore = "tests/topology/shards.py --placement orchestrates three disposable primaries"]
 async fn offline() {
     let phase = std::env::var("FLOW_PHASE").unwrap();
     if phase == "seed" {

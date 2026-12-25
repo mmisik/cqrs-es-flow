@@ -56,7 +56,7 @@ async fn missing_capture(route: &Routed<'_, App>) {
 }
 
 #[tokio::test]
-#[ignore = "benchmarks/shards.py --receipts uses disposable primaries"]
+#[ignore = "tests/topology/shards.py --receipts uses disposable primaries"]
 async fn scope() {
     let stores = stores("prepare").await;
     let router = manifest().connect(stores.clone(), build).await.unwrap();

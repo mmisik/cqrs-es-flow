@@ -1,4 +1,4 @@
-//! Run from the repository root with `python -B benchmarks/shards.py 16 --example`.
+//! Run from the repository root with `python -B tests/topology/shards.py 16 --example`.
 //! Only use disposable, empty databases named flow for the setup phase.
 #![allow(clippy::print_stdout)]
 

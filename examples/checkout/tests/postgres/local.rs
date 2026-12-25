@@ -167,7 +167,7 @@ async fn operations(router: &Router<Shop>, b: &Shop) {
 }
 
 #[tokio::test]
-#[ignore = "benchmarks/shards.py --local-checkout uses disposable primaries"]
+#[ignore = "tests/topology/shards.py --local-checkout uses disposable primaries"]
 async fn checkout() {
     let router = shops().await;
     let north = router.group(4, "north", 7, "42").unwrap();

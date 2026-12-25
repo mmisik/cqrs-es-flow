@@ -71,7 +71,7 @@ const SHORT: Duration = Duration::from_millis(150);
 const BUDGET: Duration = Duration::from_secs(3);
 
 #[tokio::test]
-#[ignore = "benchmarks/shards.py --combined drives a restart and outage"]
+#[ignore = "tests/topology/shards.py --combined drives a restart and outage"]
 async fn projection() {
     let phase = std::env::var("FLOW_PHASE").unwrap();
     let router = manifest()
@@ -292,7 +292,7 @@ async fn standby(name: &str) -> PgPool {
 }
 
 #[tokio::test]
-#[ignore = "benchmarks/shards.py --combined-replica drives two physical standbys"]
+#[ignore = "tests/topology/shards.py --combined-replica drives two physical standbys"]
 async fn replica() {
     let router = manifest()
         .connect(stores("prepare").await, build)
@@ -436,7 +436,7 @@ async fn replica() {
 }
 
 #[tokio::test]
-#[ignore = "benchmarks/shards.py --recovery drives erasure, backup and replacement"]
+#[ignore = "tests/topology/shards.py --recovery drives erasure, backup and replacement"]
 async fn recovery() {
     let phase = std::env::var("FLOW_PHASE").unwrap();
     let stores = stores(&phase).await;

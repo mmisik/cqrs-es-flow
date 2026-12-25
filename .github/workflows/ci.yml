@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,6 +20,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
+      - run: cargo build --locked --workspace
+      - run: cargo build --locked -p cqrs-es-flow -p postgres-es-flow -p cqrs-es-flow-snapshot --no-default-features
+      - run: python3 -B -m unittest discover -s tests/topology
       - run: cargo clippy --workspace --all-targets --all-features
       - run: cargo doc --workspace --no-deps --all-features
         env:
@@ -66,3 +70,47 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
+
+  # The drivers create isolated databases, stop servers and promote a standby.
+  # Keep these fault injections separate from the SQLx service above.
+  topology:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["13", "14", "15", "16", "17"]
+    env:
+      PG_MAJOR: ${{ matrix.postgres }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+      - uses: Swatinem/rust-cache@v2
+      - run: docker pull "postgres:$PG_MAJOR-alpine"
+      - run: python3 -B tests/topology/table_layouts.py "$PG_MAJOR" --output target/layouts
+      - run: python3 -B tests/topology/replica.py "$PG_MAJOR"
+      - run: python3 -B tests/topology/generations.py "$PG_MAJOR"
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --example
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --isolation
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --local-checkout
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR"
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --combined
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --receipts
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --import-crashes
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --combined-replica
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --recovery
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --placement
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --partitioned
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --partitioned --combined
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --checkout
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --authority
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --stopped
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --online
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --workflow-moves
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --online-load steady
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --online-load overload
+      - run: python3 -B tests/topology/transfer.py "$PG_MAJOR"
+      - run: python3 -B tests/topology/phase11.py --postgres "$PG_MAJOR" --seconds 60 --output target/phase11.jsonl
