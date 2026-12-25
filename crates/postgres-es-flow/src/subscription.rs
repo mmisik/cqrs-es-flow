@@ -23,6 +23,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use tracing::{debug, warn};
 
 use crate::log;
+use crate::partition::{self, Partition};
 use crate::store::PgFlowStore;
 use crate::writes;
 use cqrs_es_flow::store::ProjectionRouting;
@@ -65,6 +66,8 @@ const CANCEL_BOUND: Duration = Duration::from_secs(5);
 pub struct PgTx {
     pub(crate) tx: Transaction<'static, Postgres>,
     pub(crate) name: String,
+    checkpoint_key: String,
+    pub(crate) partition: Option<Partition>,
     /// The checkpoint this transaction locked. `advance` does not change it.
     pub(crate) checkpoint: LogPosition,
     /// Where `read_batch` continues: the locked checkpoint, or the position `advance` moved to.
@@ -142,7 +145,7 @@ impl SubscriptionTx for PgTx {
             if self.idle {
                 return Ok(Vec::new());
             }
-            let batch = log::read_batch(&mut self.tx, self.cursor, limit).await?;
+            let batch = log::read_batch(&mut self.tx, self.cursor, limit, self.partition).await?;
             match batch.violation {
                 // Nothing safe to deliver: the worker parks the subscription. The checkpoint
                 // stays just before the offending row.
@@ -240,7 +243,7 @@ impl SubscriptionTx for PgTx {
                 armed.statement_timeout = false;
             }
             sqlx::query(ADVANCE_SQL)
-                .bind(&self.name)
+                .bind(&self.checkpoint_key)
                 .bind(to.tx.to_string())
                 .bind(to.position)
                 .execute(&mut *self.tx)
@@ -268,9 +271,41 @@ UPDATE flow_checkpoints
  WHERE name = $1";
 
 /// `$2` is the worker's `now`, or NULL to compare against the database clock.
-const STATE_COLUMNS: &str = "flow_checkpoints.tx::text AS tx, position, parked, partition_count, routing_version, generation, source_type, view_table,
-       coalesce(retry_at > coalesce($2, clock_timestamp()), false) AS retry_pending,
+const STATE_COLUMNS: &str = "p.name, p.tx::text AS tx, p.position, p.parked,
+       coalesce(p.retry_at > coalesce($2, clock_timestamp()), false) AS retry_pending,
        flow_restore_pending() AS from_future";
+
+/// Read the definition again in the locking statement. Only the child is
+/// locked, so other partitions of the same projection can run concurrently.
+async fn checkpoint_row(
+    conn: &mut PgConnection,
+    name: &str,
+    clock: Option<DateTime<Utc>>,
+    partition: Option<Partition>,
+    lock: bool,
+) -> Result<Option<sqlx::postgres::PgRow>, FlowError> {
+    let tail = if partition.is_some() {
+        "c.partition_count,c.routing_version,c.generation,c.source_type,c.view_table
+         FROM flow_checkpoints p JOIN flow_checkpoints c
+           ON c.name=p.projection_name AND c.generation=p.projection_generation
+         WHERE p.projection_name=$1 AND p.projection_generation=$3 AND p.partition_id=$4
+           AND c.partitions_ready AND p.partition_id<c.partition_count"
+    } else {
+        "p.partition_count,p.routing_version,p.generation,p.source_type,p.view_table
+         FROM flow_checkpoints p WHERE p.name=$1 AND p.projection_name IS NULL"
+    };
+    let locking = if lock {
+        " FOR UPDATE OF p SKIP LOCKED"
+    } else {
+        ""
+    };
+    let sql = format!("SELECT {STATE_COLUMNS}, {tail}{locking}");
+    let mut query = sqlx::query(&sql).bind(name).bind(clock);
+    if let Some(p) = partition {
+        query = query.bind(p.generation).bind(p.id);
+    }
+    query.fetch_optional(conn).await.map_err(FlowError::storage)
+}
 
 /// What `begin` needs to know about a checkpoint row.
 struct Checkpoint {
@@ -286,13 +321,14 @@ struct Checkpoint {
 fn decode_checkpoint(
     row: &sqlx::postgres::PgRow,
     routing: Option<&ProjectionRouting>,
+    partitioned: bool,
 ) -> Result<Checkpoint, FlowError> {
     let count: Option<i32> = row.try_get("partition_count").map_err(FlowError::storage)?;
-    if count != routing.map(|r| r.count) {
+    if count != routing.map(|r| r.count) || (count.unwrap_or(1) > 1) != partitioned {
         return Err(FlowError::Invalid("subscription routing mismatch".into()));
     }
     if let Some(r) = routing
-        && (r.count != 1
+        && (r.count < 1
             || r.version != 1
             || r.generation <= 0
             || row
@@ -395,34 +431,33 @@ pub(crate) async fn begin(
     name: &str,
     now: DateTime<Utc>,
     routing: Option<&ProjectionRouting>,
+    partition_id: Option<i32>,
 ) -> Result<Option<Box<dyn SubscriptionTx>>, FlowError> {
-    store.remember(name);
     let clock = store.options.use_worker_clock.then_some(now);
     let pool = &store.pool;
 
-    let state_sql = format!("SELECT {STATE_COLUMNS} FROM flow_checkpoints WHERE name = $1");
+    let partition = match (partition_id, routing) {
+        (Some(id), Some(r)) if r.count > 1 && (0..r.count).contains(&id) => Some(Partition {
+            count: r.count,
+            id,
+            generation: r.generation,
+        }),
+        (None, _) => {
+            store.remember(name);
+            None
+        }
+        _ => return Err(FlowError::Invalid("invalid partition".into())),
+    };
     let mut conn = store.worker_connection().await?;
-    let mut row = sqlx::query(&state_sql)
-        .bind(name)
-        .bind(clock)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(FlowError::storage)?;
+    let mut row = checkpoint_row(&mut conn, name, clock, partition, false).await?;
     if row.is_none() && routing.is_none() {
         ensure_checkpoint(&mut conn, name).await?;
-        row = sqlx::query(&state_sql)
-            .bind(name)
-            .bind(clock)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(FlowError::storage)?;
+        row = checkpoint_row(&mut conn, name, clock, None, false).await?;
     }
-    let seen = decode_checkpoint(
-        &row.ok_or_else(|| {
-            FlowError::Invalid(format!("checkpoint row of subscription `{name}` vanished"))
-        })?,
-        routing,
-    )?;
+    let row = row.ok_or_else(|| {
+        FlowError::Invalid(format!("missing checkpoint for subscription `{name}`"))
+    })?;
+    let seen = decode_checkpoint(&row, routing, partition.is_some())?;
     // A logically restored database orders new events before the restored checkpoints: reading
     // would silently find nothing. Refuse until the ids are rebased.
     if seen.from_future {
@@ -434,7 +469,9 @@ pub(crate) async fn begin(
     if seen.blocked {
         return Ok(None);
     }
-    let readable = log::peek(&mut conn, seen.position).await?.is_some();
+    let readable = log::peek(&mut conn, seen.position, partition)
+        .await?
+        .is_some();
     drop(conn);
 
     let mut tx = pool.begin().await.map_err(FlowError::storage)?;
@@ -442,6 +479,8 @@ pub(crate) async fn begin(
         let tx: Box<dyn SubscriptionTx> = Box::new(PgTx {
             tx,
             name: name.to_owned(),
+            checkpoint_key: row.try_get("name").map_err(FlowError::storage)?,
+            partition,
             checkpoint: seen.position,
             cursor: seen.position,
             now,
@@ -451,28 +490,23 @@ pub(crate) async fn begin(
         });
         return Ok(Some(tx));
     }
-    let lock_sql = format!(
-        "SELECT {STATE_COLUMNS} FROM flow_checkpoints WHERE name = $1 FOR UPDATE SKIP LOCKED"
-    );
-    let locked = sqlx::query(&lock_sql)
-        .bind(name)
-        .bind(clock)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(FlowError::storage)?;
+    let locked = checkpoint_row(&mut tx, name, clock, partition, true).await?;
     let Some(locked) = locked else {
         // Another consumer holds the row (rollback happens on drop).
         metrics::counter!(CONTENDED, "subscription" => name.to_owned()).increment(1);
         debug!(subscription = name, "checkpoint locked by another consumer");
         return Ok(None);
     };
-    let locked = decode_checkpoint(&locked, routing)?;
+    let checkpoint_key = locked.try_get("name").map_err(FlowError::storage)?;
+    let locked = decode_checkpoint(&locked, routing, partition.is_some())?;
     if locked.blocked {
         return Ok(None);
     }
     Ok(Some(Box::new(PgTx {
         tx,
         name: name.to_owned(),
+        checkpoint_key,
+        partition,
         checkpoint: locked.position,
         cursor: locked.position,
         now,
@@ -555,7 +589,7 @@ async fn anything_readable(store: &PgFlowStore) -> Result<bool, FlowError> {
         tx: log::parse_xid(&tx)?,
         position,
     };
-    Ok(log::peek(&mut conn, after).await?.is_some())
+    Ok(log::peek(&mut conn, after, None).await?.is_some())
 }
 
 /// Shared between clones of a [`PgFlowStore`].
@@ -668,6 +702,7 @@ pub(crate) async fn record_failure(
     name: &str,
     at: LogPosition,
     failure: SubscriptionFailure<'_>,
+    partition: Option<(i64, i32)>,
 ) -> Result<FailureOutcome, FlowError> {
     let mut tx = store.pool.begin().await.map_err(FlowError::storage)?;
     // Use set_config because SET cannot bind parameters.
@@ -676,20 +711,33 @@ pub(crate) async fn record_failure(
         .execute(&mut *tx)
         .await
         .map_err(FlowError::storage)?;
-    sqlx::query("INSERT INTO flow_checkpoints (name) VALUES ($1) ON CONFLICT (name) DO NOTHING")
+    let key = if let Some((generation, id)) = partition {
+        match partition::resolve(&mut tx, name, generation, id).await {
+            Err(FlowError::NotFound(_)) => return Ok(FailureOutcome::Stale),
+            key => key?,
+        }
+    } else {
+        sqlx::query(
+            "INSERT INTO flow_checkpoints (name) VALUES ($1) ON CONFLICT (name) DO NOTHING",
+        )
         .bind(name)
         .execute(&mut *tx)
         .await
         .map_err(FlowError::storage)?;
+        name.to_owned()
+    };
     let row = match sqlx::query(
         "SELECT tx::text AS tx, position, attempts
-           FROM flow_checkpoints WHERE name = $1 FOR UPDATE",
+           FROM flow_checkpoints WHERE name = $1 AND (projection_name IS NOT NULL)=$2
+           AND coalesce(partition_count,1)=1 FOR UPDATE",
     )
-    .bind(name)
+    .bind(&key)
+    .bind(partition.is_some())
     .fetch_one(&mut *tx)
     .await
     {
         Ok(row) => row,
+        Err(sqlx::Error::RowNotFound) => return Ok(FailureOutcome::Stale),
         // Another session holds the row (a consumer mid-batch, or a statement that outlived its
         // handler): the failure is not recorded now, and the worker retries the subscription.
         Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some(LOCK_NOT_AVAILABLE) => {
@@ -723,7 +771,7 @@ pub(crate) async fn record_failure(
                 parked_at = CASE WHEN $5 THEN coalesce(parked_at, clock_timestamp()) END
           WHERE name = $1",
     )
-    .bind(name)
+    .bind(&key)
     .bind(i32::try_from(attempts).unwrap_or(i32::MAX))
     .bind(failure.error)
     .bind(retry_at)
@@ -862,7 +910,7 @@ pub(crate) async fn resume(store: &PgFlowStore, name: &str) -> Result<(), FlowEr
     let done = sqlx::query(
         "UPDATE flow_checkpoints
             SET parked = false, parked_at = NULL, attempts = 0, retry_at = NULL
-          WHERE name = $1",
+          WHERE name = $1 AND projection_name IS NULL AND coalesce(partition_count,1)=1",
     )
     .bind(name)
     .execute(&store.pool)
@@ -878,7 +926,7 @@ pub(crate) async fn resume_in_transaction(
     conn: &mut sqlx::PgConnection,
     name: &str,
 ) -> Result<bool, FlowError> {
-    let result = sqlx::query("UPDATE flow_checkpoints SET parked = false, parked_at = NULL, attempts = 0, retry_at = NULL WHERE name = $1 AND parked")
+    let result = sqlx::query("UPDATE flow_checkpoints SET parked = false, parked_at = NULL, attempts = 0, retry_at = NULL WHERE name = $1 AND parked AND projection_name IS NULL AND coalesce(partition_count,1)=1")
         .bind(name).execute(conn).await.map_err(FlowError::storage)?;
     Ok(result.rows_affected() == 1)
 }

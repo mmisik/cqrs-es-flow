@@ -34,6 +34,9 @@ pub enum SchemaDrift {
     /// The checkpoint routing format or routing function is missing.
     #[error("projection routing schema is missing or invalid")]
     ProjectionRouting,
+    /// A partition index, progress row or ownership column is missing.
+    #[error("partition delivery schema is missing or incomplete")]
+    PartitionDelivery,
     /// The events relation is absent.
     #[error("events table is missing")]
     EventsTableMissing {
@@ -283,6 +286,34 @@ async fn verify_in_transaction(
     .map_err(SchemaDrift::Storage)?;
     if !routing {
         return Err(SchemaDrift::ProjectionRouting);
+    }
+    let installed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM pg_constraint WHERE conrelid=to_regclass('flow_checkpoints')
+            AND conname='flow_partition_key' AND convalidated)
+            AND EXISTS(SELECT FROM pg_constraint WHERE conrelid=to_regclass('flow_view_rows')
+            AND conname='flow_partition_owner' AND convalidated)
+            AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('flow_checkpoints')
+            AND attname='partitions_ready' AND NOT attisdropped) AND to_regclass('flow_partition_health') IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(SchemaDrift::Storage)?;
+    if !installed {
+        return Err(SchemaDrift::PartitionDelivery);
+    }
+    let counts: Vec<(i32, bool)> =
+        sqlx::query_as("SELECT partition_count,complete FROM flow_partition_health")
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(SchemaDrift::Storage)?;
+    for (count, complete) in counts {
+        if !complete
+            || !crate::partition::indexed(conn, count)
+                .await
+                .map_err(SchemaDrift::Storage)?
+        {
+            return Err(SchemaDrift::PartitionDelivery);
+        }
     }
     let table = events_table.to_owned();
     if !observed.events_table_exists {

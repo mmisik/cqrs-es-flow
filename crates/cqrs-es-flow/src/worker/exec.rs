@@ -42,6 +42,45 @@ const UNROUTABLE_RETRY: RetryPolicy = RetryPolicy {
 struct Subscription {
     name: &'static str,
     handler: Option<Arc<dyn DynEventHandler>>,
+    partition: i32,
+}
+
+impl Subscription {
+    fn routing(&self) -> Option<&crate::store::ProjectionRouting> {
+        self.handler.as_ref().and_then(|h| h.projection_routing())
+    }
+
+    fn gauge(&self, key: &'static str) -> metrics::Gauge {
+        if self.count() > 1 {
+            metrics::gauge!(key,"subscription"=>self.name,"partition"=>self.partition.to_string())
+        } else {
+            metrics::gauge!(key,"subscription"=>self.name)
+        }
+    }
+
+    fn count(&self) -> i32 {
+        self.routing().map_or(1, |r| r.count)
+    }
+
+    async fn record_failure(
+        &self,
+        store: &dyn crate::store::FlowStore,
+        at: LogPosition,
+        failure: SubscriptionFailure<'_>,
+    ) -> Result<FailureOutcome, FlowError> {
+        match self.routing() {
+            Some(r) if r.count > 1 => {
+                store
+                    .record_partition_failure(self.name, r.generation, self.partition, at, failure)
+                    .await
+            }
+            _ => {
+                store
+                    .record_subscription_failure(self.name, at, failure)
+                    .await
+            }
+        }
+    }
 }
 
 // Balance the gauge even when the enclosing batch future is cancelled.
@@ -190,6 +229,8 @@ enum Pass {
     /// ends right before the failing event; then record `error` there. Nothing after the
     /// failing event is read.
     Recovery {
+        /// A competing worker may have committed between rollback and replay.
+        expected: LogPosition,
         /// Events between the checkpoint and the failing event.
         remaining: usize,
         /// The failing event's error, recorded once the replay is committed.
@@ -216,11 +257,13 @@ impl Worker {
             .map(|r| Subscription {
                 name: r.name(),
                 handler: Some(Arc::clone(r)),
+                partition: 0,
             })
             .collect();
         subs.push(Subscription {
             name: WAITS_SUBSCRIPTION,
             handler: None,
+            partition: 0,
         });
         subs
     }
@@ -280,19 +323,31 @@ impl Worker {
         loop {
             let mut progressed = false;
             for sub in subs {
+                // Preserve ordered drain semantics. A hot partition yields
+                // after one batch to every other partition.
+                let mut current = sub.clone();
+                let count = current.count();
                 loop {
-                    let outcome = self.process_batch(sub).await?;
+                    let outcome = self.process_batch(&current).await?;
                     report.events_handled += outcome.handled;
                     match outcome.kind {
-                        BatchKind::Progress { .. } => progressed = true,
+                        BatchKind::Progress { .. } => {
+                            progressed = true;
+                            if count == 1 {
+                                continue;
+                            }
+                        }
                         BatchKind::Failed { parked } => {
                             progressed |= outcome.handled > 0;
                             if parked && !report.parked.iter().any(|n| n == sub.name) {
                                 report.parked.push(sub.name.to_owned());
                             }
-                            break;
                         }
-                        BatchKind::Idle | BatchKind::Blocked => break,
+                        BatchKind::Idle | BatchKind::Blocked => {}
+                    }
+                    current.partition += 1;
+                    if current.partition >= count {
+                        break;
                     }
                 }
             }
@@ -328,8 +383,10 @@ impl Worker {
         }
     }
 
-    async fn subscription_loop(&self, sub: Subscription, shutdown: CancellationToken) {
+    async fn subscription_loop(&self, mut sub: Subscription, shutdown: CancellationToken) {
         let poll = self.inner.config.poll_interval;
+        let count = sub.count();
+        let mut more = false;
         while !shutdown.is_cancelled() {
             let result = self.process_batch(&sub).await;
             if !shutdown.is_cancelled()
@@ -345,6 +402,28 @@ impl Worker {
                     Err(_) => TickOutcome::Error,
                 };
                 callback(TickLoop::Subscription(sub.name), outcome);
+            }
+            if count > 1 {
+                // One in-flight batch per logical subscription per worker. Poll
+                // again after a complete sweep, even if the last partition is parked.
+                if let Err(e) = &result {
+                    tracing::warn!(subscription=sub.name,partition=sub.partition,error=%e,"partition pass failed");
+                }
+                more |= matches!(
+                    result,
+                    Ok(BatchOutcome {
+                        kind: BatchKind::Progress { full: true },
+                        ..
+                    })
+                );
+                sub.partition = (sub.partition + 1) % count;
+                if sub.partition == 0 && !std::mem::take(&mut more) {
+                    tokio::select! {
+                        () = shutdown.cancelled() => {}
+                        () = tokio::time::sleep(poll) => {}
+                    }
+                }
+                continue;
             }
             match result {
                 Ok(outcome) => {
@@ -471,7 +550,10 @@ impl Worker {
         async {
             loop {
                 let now = self.inner.clock.now();
-                let open = match sub.handler.as_ref().and_then(|h| h.projection_routing()) {
+                let open = match sub.routing() {
+                    Some(routing) if routing.count > 1 => {
+                        store.begin_partition(sub.name, now, routing, sub.partition)
+                    }
                     Some(routing) => store.begin_projection(sub.name, now, routing),
                     None => store.begin_subscription(sub.name, now),
                 };
@@ -481,6 +563,20 @@ impl Worker {
                         handled: handled_total,
                     });
                 };
+                if let Pass::Recovery {
+                    expected,
+                    ref error,
+                    ..
+                } = pass
+                    && tx.checkpoint() != expected
+                {
+                    release(tx).await;
+                    Self::note_stale(sub, error);
+                    return Ok(BatchOutcome {
+                        kind: BatchKind::Blocked,
+                        handled: handled_total,
+                    });
+                }
                 let events = match tx.read_batch(pass.limit(batch)).await {
                     Ok(events) => events,
                     Err(FlowError::OrderingViolation(message)) => {
@@ -502,7 +598,7 @@ impl Worker {
                 };
                 if events.is_empty() {
                     release(tx).await;
-                    metrics::gauge!(metric::SUBSCRIPTION_LAG, "subscription" => sub.name).set(0.0);
+                    sub.gauge(metric::SUBSCRIPTION_LAG).set(0.0);
                     return Ok(BatchOutcome {
                         kind: BatchKind::Idle,
                         handled: handled_total,
@@ -553,12 +649,15 @@ impl Worker {
                         let cut = done.consumed < events.len();
                         match pass {
                             Pass::Normal => {}
-                            Pass::Recovery { remaining, error } => {
+                            Pass::Recovery {
+                                remaining, error, ..
+                            } => {
                                 if cut {
                                     // The replay ran out of budget: the committed checkpoint
                                     // is `last`, and the failing event is still
                                     // `remaining - consumed` events away.
                                     pass = Pass::Recovery {
+                                        expected: last,
                                         remaining: remaining.saturating_sub(done.consumed).max(1),
                                         error,
                                     };
@@ -575,10 +674,8 @@ impl Worker {
                         }
                         let full = cut || events.len() >= batch;
                         let lag = if full { events.len() as f64 } else { 0.0 };
-                        metrics::gauge!(metric::SUBSCRIPTION_LAG, "subscription" => sub.name)
-                            .set(lag);
-                        metrics::gauge!(metric::SUBSCRIPTION_PARKED, "subscription" => sub.name)
-                            .set(0.0);
+                        sub.gauge(metric::SUBSCRIPTION_LAG).set(lag);
+                        sub.gauge(metric::SUBSCRIPTION_PARKED).set(0.0);
                         return Ok(BatchOutcome {
                             kind: BatchKind::Progress { full },
                             handled: handled_total,
@@ -610,6 +707,7 @@ impl Worker {
                         // Replay the `index` events before it (a failure during a replay
                         // replaces the earlier one: it is the first failing event now).
                         pass = Pass::Recovery {
+                            expected: at,
                             remaining: index,
                             error,
                         };
@@ -734,10 +832,8 @@ impl Worker {
             policy: self.inner.config.subscription_retry,
             park_now: true,
         };
-        let outcome = self
-            .inner
-            .store
-            .record_subscription_failure(sub.name, at, failure)
+        let outcome = sub
+            .record_failure(self.inner.store.as_ref(), at, failure)
             .await?;
         if outcome == FailureOutcome::Stale {
             Self::note_stale(sub, error);
@@ -749,7 +845,7 @@ impl Worker {
             "subscription parked: ordering violation"
         );
         metrics::counter!(metric::HANDLER_FAILURES, "subscription" => sub.name).increment(1);
-        metrics::gauge!(metric::SUBSCRIPTION_PARKED, "subscription" => sub.name).set(1.0);
+        sub.gauge(metric::SUBSCRIPTION_PARKED).set(1.0);
         Ok(true)
     }
 
@@ -767,10 +863,8 @@ impl Worker {
             policy: self.inner.config.subscription_retry,
             park_now: false,
         };
-        let outcome = self
-            .inner
-            .store
-            .record_subscription_failure(sub.name, at, failure)
+        let outcome = sub
+            .record_failure(self.inner.store.as_ref(), at, failure)
             .await?;
         match outcome {
             FailureOutcome::Stale => {
@@ -792,8 +886,7 @@ impl Worker {
                     "handler failed"
                 );
                 if parked {
-                    metrics::gauge!(metric::SUBSCRIPTION_PARKED, "subscription" => sub.name)
-                        .set(1.0);
+                    sub.gauge(metric::SUBSCRIPTION_PARKED).set(1.0);
                 }
                 Ok(BatchKind::Failed { parked })
             }

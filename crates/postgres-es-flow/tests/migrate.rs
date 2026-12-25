@@ -407,6 +407,11 @@ const PINNED: &[(i64, &str, &str)] = &[
         "projection_routing",
         "ff1c12f4433b4c37d77ff78acdb900dc94bed925d828a6a5a47dafa9b37a76a9",
     ),
+    (
+        4,
+        "partition_delivery",
+        "6de256e28cacf4f94fa62bb3491605979df604aeb869a3abd51233179decc789",
+    ),
 ];
 
 const FROZEN: &str = "A database stores the checksum it applied, and `migrate` refuses to \

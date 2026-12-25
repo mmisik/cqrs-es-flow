@@ -198,7 +198,7 @@ impl FlowStore for PgFlowStore {
         name: &'a str,
         now: DateTime<Utc>,
     ) -> BoxFuture<'a, Result<Option<Box<dyn SubscriptionTx>>, FlowError>> {
-        Box::pin(subscription::begin(self, name, now, None))
+        Box::pin(subscription::begin(self, name, now, None, None))
     }
 
     fn begin_projection<'a>(
@@ -207,7 +207,40 @@ impl FlowStore for PgFlowStore {
         now: DateTime<Utc>,
         routing: &'a cqrs_es_flow::store::ProjectionRouting,
     ) -> BoxFuture<'a, Result<Option<Box<dyn SubscriptionTx>>, FlowError>> {
-        Box::pin(subscription::begin(self, name, now, Some(routing)))
+        Box::pin(subscription::begin(self, name, now, Some(routing), None))
+    }
+
+    fn begin_partition<'a>(
+        &'a self,
+        name: &'a str,
+        now: DateTime<Utc>,
+        routing: &'a cqrs_es_flow::store::ProjectionRouting,
+        partition: i32,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn SubscriptionTx>>, FlowError>> {
+        Box::pin(subscription::begin(
+            self,
+            name,
+            now,
+            Some(routing),
+            Some(partition),
+        ))
+    }
+
+    fn record_partition_failure<'a>(
+        &'a self,
+        name: &'a str,
+        generation: i64,
+        partition: i32,
+        at: LogPosition,
+        failure: SubscriptionFailure<'a>,
+    ) -> BoxFuture<'a, Result<FailureOutcome, FlowError>> {
+        Box::pin(subscription::record_failure(
+            self,
+            name,
+            at,
+            failure,
+            Some((generation, partition)),
+        ))
     }
 
     fn wait_for_log(&self, max: Duration) -> BoxFuture<'_, ()> {
@@ -220,7 +253,7 @@ impl FlowStore for PgFlowStore {
         at: LogPosition,
         failure: SubscriptionFailure<'a>,
     ) -> BoxFuture<'a, Result<FailureOutcome, FlowError>> {
-        Box::pin(subscription::record_failure(self, name, at, failure))
+        Box::pin(subscription::record_failure(self, name, at, failure, None))
     }
 
     fn subscription<'a>(

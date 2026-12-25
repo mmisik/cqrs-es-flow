@@ -104,6 +104,14 @@ pub mod __sql {
     }
     /// The lock-free peek (`$1` cursor tx as text, `$2` cursor position).
     pub const PEEK: &str = crate::log::PEEK_SQL;
+    /// Partition read with a bound partition number at $3.
+    pub fn partition_read(count: i32, limit: usize) -> String {
+        crate::log::partition_sql(&read_batch(limit), count)
+    }
+    /// Partition peek with the same parameters.
+    pub fn partition_peek(count: i32) -> String {
+        crate::log::partition_sql(PEEK, count)
+    }
     /// The `latest_position` lookup (`$1` aggregate type, `$2` aggregate id).
     pub fn latest_position() -> &'static str {
         crate::subscription::LATEST_POSITION_SQL

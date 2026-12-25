@@ -10,6 +10,7 @@
 //! in the same query (one unique-index probe per row). It is stateless, so it holds across
 //! restarts and competing consumers: the predecessor sorts first, hence was delivered first.
 
+use crate::partition::Partition;
 use chrono::{DateTime, Utc};
 use cqrs_es_flow::FlowError;
 use cqrs_es_flow::log::{LogEvent, LogPosition};
@@ -176,20 +177,33 @@ pub(crate) fn read_batch_sql(limit: usize) -> String {
     READ_BATCH_SQL.replace("LIMIT $3", &format!("LIMIT {}", limit.max(1)))
 }
 
+/// Keep the count literal so even a generic plan matches its expression index.
+pub(crate) fn partition_sql(sql: &str, count: i32) -> String {
+    sql.replace(
+        "WHERE (l.tx, l.position)",
+        &format!("WHERE flow_partition_v1(l.aggregate_type,l.aggregate_id,{count}) = $3 AND (l.tx, l.position)"),
+    )
+}
+
 /// Reads up to `limit` events after `after`, below the xmin horizon, in `(tx, position)` order,
 /// stopping before the first event whose predecessor is missing or sorts at/after it.
 pub(crate) async fn read_batch(
     conn: &mut PgConnection,
     after: LogPosition,
     limit: usize,
+    partition: Option<Partition>,
 ) -> Result<Batch, FlowError> {
-    let sql = read_batch_sql(limit);
-    let rows = sqlx::query(&sql)
+    let mut sql = read_batch_sql(limit);
+    if let Some(p) = partition {
+        sql = partition_sql(&sql, p.count);
+    }
+    let mut query = sqlx::query(&sql)
         .bind(after.tx.to_string())
-        .bind(after.position)
-        .fetch_all(conn)
-        .await
-        .map_err(FlowError::storage)?;
+        .bind(after.position);
+    if let Some(p) = partition {
+        query = query.bind(p.id);
+    }
+    let rows = query.fetch_all(conn).await.map_err(FlowError::storage)?;
     let mut batch = Batch {
         events: Vec::with_capacity(rows.len()),
         violation: None,
@@ -209,11 +223,14 @@ pub(crate) async fn read_batch(
 pub(crate) async fn peek(
     conn: &mut PgConnection,
     after: LogPosition,
+    partition: Option<Partition>,
 ) -> Result<Option<i64>, FlowError> {
-    sqlx::query_scalar(PEEK_SQL)
+    let sql = partition.map(|p| partition_sql(PEEK_SQL, p.count));
+    let mut query = sqlx::query_scalar(sql.as_deref().unwrap_or(PEEK_SQL))
         .bind(after.tx.to_string())
-        .bind(after.position)
-        .fetch_optional(conn)
-        .await
-        .map_err(FlowError::storage)
+        .bind(after.position);
+    if let Some(p) = partition {
+        query = query.bind(p.id);
+    }
+    query.fetch_optional(conn).await.map_err(FlowError::storage)
 }

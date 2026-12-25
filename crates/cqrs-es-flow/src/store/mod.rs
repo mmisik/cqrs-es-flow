@@ -67,6 +67,29 @@ pub trait FlowStore: Send + Sync + 'static {
         Box::pin(async { Err(FlowError::Invalid("projection routing unsupported".into())) })
     }
 
+    /// Opens one independently locked projection partition.
+    fn begin_partition<'a>(
+        &'a self,
+        _name: &'a str,
+        _now: DateTime<Utc>,
+        _routing: &'a ProjectionRouting,
+        _partition: i32,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn SubscriptionTx>>, FlowError>> {
+        Box::pin(async { Err(FlowError::Invalid("partition delivery unsupported".into())) })
+    }
+
+    /// Records failure only against the specified generation, partition and cursor.
+    fn record_partition_failure<'a>(
+        &'a self,
+        _name: &'a str,
+        _generation: i64,
+        _partition: i32,
+        _at: LogPosition,
+        _failure: SubscriptionFailure<'a>,
+    ) -> BoxFuture<'a, Result<FailureOutcome, FlowError>> {
+        Box::pin(async { Err(FlowError::Invalid("partition delivery unsupported".into())) })
+    }
+
     /// Resolves when new log events may be available, or after `max` at the latest.
     fn wait_for_log(&self, max: Duration) -> BoxFuture<'_, ()>;
 

@@ -4,6 +4,8 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "views/partitions.rs"]
+mod partitions;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -900,7 +902,13 @@ async fn racing_projection_definitions_cannot_both_register(pool: PgPool) {
         handler().register_partitions(&pool, 3, 1),
         handler().register_partitions(&pool, 4, 1)
     );
-    assert_ne!(a.is_ok(), b.is_ok());
+    assert_ne!(
+        a.is_ok(),
+        b.is_ok(),
+        "{:?} {:?}",
+        a.as_ref().err(),
+        b.as_ref().err()
+    );
     let h = a.or(b).unwrap();
     let routing = h.projection_routing().unwrap();
     assert!(
@@ -923,7 +931,7 @@ async fn racing_projection_definitions_cannot_both_register(pool: PgPool) {
         Worker::builder(store(&pool))
             .typed_event_handler::<Counter, _>(h)
             .build()
-            .is_err()
+            .is_ok()
     );
 }
 

@@ -46,6 +46,11 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "projection_routing",
         sql: include_str!("../migrations/0003_projection_routing.sql"),
     },
+    Migration {
+        version: 4,
+        description: "partition_delivery",
+        sql: include_str!("../migrations/0004_partition_delivery.sql"),
+    },
 ];
 
 /// The transaction-level advisory lock key that serializes [`migrate`] across processes

@@ -507,10 +507,10 @@ impl WorkerBuilder {
         let mut names = std::collections::HashSet::new();
         for r in &self.handlers {
             if r.projection_routing()
-                .is_some_and(|routing| routing.count != 1)
+                .is_some_and(|routing| !(1..=1024).contains(&routing.count))
             {
                 errors.push(format!(
-                    "subscription `{}` requires independent partition checkpoints",
+                    "subscription `{}` has invalid partition count",
                     r.name()
                 ));
             }

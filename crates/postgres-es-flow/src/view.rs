@@ -63,14 +63,16 @@ pub struct PgViewHandler<A, V> {
 
 /// Records the first write of a row (`$1` table, `$2` view id, `$3` subscription). Nothing is
 /// inserted when a record exists already: a record without its row.
-const CLAIM_ROW: &str = "INSERT INTO flow_view_rows (view_table, view_id, subscription, version)
-     VALUES ($1, $2, $3, 1)
+const CLAIM_ROW: &str = "INSERT INTO flow_view_rows (view_table, view_id, subscription, version, projection_generation, partition_id)
+     VALUES ($1, $2, $3, 1,$4,$5)
      ON CONFLICT (view_table, view_id) DO NOTHING";
 
 /// Moves this subscription's record from version `$4` to `$4 + 1`; nothing is updated when the
 /// row has no record, another subscription's, or another version.
 const ADVANCE_ROW: &str = "UPDATE flow_view_rows SET version = $4 + 1
-      WHERE view_table = $1 AND view_id = $2 AND subscription = $3 AND version = $4";
+      WHERE view_table = $1 AND view_id = $2 AND subscription = $3 AND version = $4
+        AND projection_generation IS NOT DISTINCT FROM $5
+        AND partition_id IS NOT DISTINCT FROM $6";
 
 impl<A, V> PgViewHandler<A, V> {
     /// A handler writing `table`: a plain ASCII identifier, optionally schema-qualified
@@ -106,8 +108,8 @@ where
 {
     /// Reserve a fresh logical name for a stream-owned projection. Repeat on
     /// startup with identical settings. Only aggregate IDs may own view rows.
-    /// Count one runs through ordered delivery. Larger counts reserve routing
-    /// only and cannot run until partition checkpoints are supported.
+    /// Count one runs through ordered delivery. Larger counts provision one
+    /// checkpoint per partition and a shared log index for that count.
     pub async fn register_partitions(
         mut self,
         pool: &sqlx::PgPool,
@@ -154,6 +156,9 @@ where
             return Err(FlowError::Invalid(format!(
                 "conflicting registration for {name}"
             )));
+        }
+        if count > 1 {
+            crate::partition::provision(&mut tx, name, generation, count).await?;
         }
         tx.commit().await.map_err(FlowError::storage)?;
         self.routing = Some(ProjectionRouting {
@@ -263,6 +268,21 @@ where
         view_id: &str,
         event: &EventEnvelope<A>,
     ) -> Result<(), ViewWriteError> {
+        let owner = pg.partition;
+        if let Some(p) = owner
+            && (pg.subscription() != V::SUBSCRIPTION
+                || !self
+                    .routing
+                    .as_ref()
+                    .is_some_and(|r| r.count == p.count && r.generation == p.generation)
+                || crate::partition_v1(A::TYPE, view_id, p.count).ok() != Some(p.id))
+        {
+            return Err(ViewWriteError::Conflict {
+                table: self.table.clone(),
+                view_id: view_id.into(),
+                why: "wrong projection partition",
+            });
+        }
         let conn = pg.sqlx();
         let row = sqlx::query(&self.select)
             .bind(view_id)
@@ -286,6 +306,8 @@ where
                 .bind(&self.table)
                 .bind(view_id)
                 .bind(V::SUBSCRIPTION)
+                .bind(owner.map(|p| p.generation))
+                .bind(owner.map(|p| p.id))
                 .execute(&mut *conn)
                 .await?
                 .rows_affected();
@@ -312,6 +334,8 @@ where
                 .bind(view_id)
                 .bind(V::SUBSCRIPTION)
                 .bind(version)
+                .bind(owner.map(|p| p.generation))
+                .bind(owner.map(|p| p.id))
                 .execute(&mut *conn)
                 .await?
                 .rows_affected();
