@@ -55,6 +55,7 @@ mod partition;
 mod prune;
 mod query;
 mod queue;
+pub mod reads;
 mod restore;
 mod schema;
 #[cfg(feature = "snapshot")]

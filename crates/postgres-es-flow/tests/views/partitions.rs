@@ -482,6 +482,20 @@ async fn wait(pool: &PgPool, target: LogPosition) {
         .unwrap();
 }
 
+struct ReadTally;
+
+impl postgres_es_flow::reads::PgRead for ReadTally {
+    type Output = i64;
+    fn sources(&self) -> cqrs_es_flow::Sources {
+        cqrs_es_flow::Sources::new().named("tally")
+    }
+    async fn read(self, conn: &mut PgConnection) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT count(*) FROM tally_view")
+            .fetch_one(conn)
+            .await
+    }
+}
+
 #[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
 async fn wait_needs_every_partition_including_filtered_and_empty_ones(pool: PgPool) {
     let _fixture = setup(&pool, "json").await;
@@ -498,6 +512,8 @@ async fn wait_needs_every_partition_including_filtered_and_empty_ones(pool: PgPo
     writer.commit().await.unwrap();
     horizon(&pool).await;
     let head = db.committed_head().await.unwrap().unwrap();
+    let router = postgres_es_flow::reads::PgReadRouter::new(pool.clone());
+    let read = || router.ask_after(ReadTally, head.into(), Duration::from_millis(250));
     let mut conn = blocker(&pool).await;
     let mut hold = conn.begin().await.unwrap();
     sqlx::query("SELECT FROM flow_checkpoints WHERE partition_id=0 FOR UPDATE")
@@ -522,6 +538,10 @@ async fn wait_needs_every_partition_including_filtered_and_empty_ones(pool: PgPo
             .handled,
         Some(LogPosition::START)
     );
+    assert!(matches!(
+        read().await,
+        Err(postgres_es_flow::reads::ReadError::Timeout)
+    ));
     hold.rollback().await.unwrap();
     rt.run_once().await.unwrap();
     let reads = QueryHandle::new(TallyReader(repo(&pool))).with_consistency(
@@ -533,6 +553,7 @@ async fn wait_needs_every_partition_including_filtered_and_empty_ones(pool: PgPo
         .unwrap()
         .unwrap();
     assert_eq!(tally.ns, [1]);
+    assert_eq!(read().await.unwrap(), 1);
     assert_eq!(
         db.sample_worker_metrics("tally", Utc::now())
             .await
@@ -547,6 +568,10 @@ async fn wait_needs_every_partition_including_filtered_and_empty_ones(pool: PgPo
     assert!(matches!(
         failed_read(&pool, head).await,
         WaitError::UnknownSource { name: "tally" }
+    ));
+    assert!(matches!(
+        read().await,
+        Err(postgres_es_flow::reads::ReadError::Timeout)
     ));
 }
 
