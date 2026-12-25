@@ -282,10 +282,20 @@ async fn verify_in_transaction(
         "SELECT to_regprocedure('flow_partition_v1(text,text,integer)') IS NOT NULL
             AND EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('flow_checkpoints')
                 AND conname='flow_projection_routing' AND convalidated)
+            AND EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('flow_checkpoints')
+                AND conname='flow_projection_definition' AND convalidated)
+            AND EXISTS (SELECT FROM pg_index i JOIN pg_attribute a
+                ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+                WHERE i.indrelid=to_regclass('flow_projection_generations')
+                  AND i.indexrelid=to_regclass('flow_one_active_projection')
+                  AND i.indisvalid AND i.indisunique AND i.indnkeyatts=1
+                  AND a.attname='logical_name'
+                  AND pg_get_expr(i.indpred,i.indrelid)='(active_epoch IS NOT NULL)')
             AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('flow_checkpoints')
                 AND NOT attisdropped AND (attname,atttypid) IN (
                 ('partition_count','integer'::regtype), ('routing_version','integer'::regtype),
-                ('generation','bigint'::regtype), ('source_type','text'::regtype), ('view_table','text'::regtype)))=5",
+                ('generation','bigint'::regtype), ('source_type','text'::regtype), ('view_table','text'::regtype),
+                ('projection_revision','bigint'::regtype), ('event_types','text[]'::regtype)))=7",
     )
     .fetch_one(&mut *conn)
     .await
@@ -299,7 +309,22 @@ async fn verify_in_transaction(
             AND EXISTS(SELECT FROM pg_constraint WHERE conrelid=to_regclass('flow_view_rows')
             AND conname='flow_partition_owner' AND convalidated)
             AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('flow_checkpoints')
-            AND attname='partitions_ready' AND NOT attisdropped) AND to_regclass('flow_partition_health') IS NOT NULL",
+            AND attname='partitions_ready' AND NOT attisdropped) AND to_regclass('flow_partition_health') IS NOT NULL
+            AND to_regprocedure('flow_complete_partitions(integer[],integer)') IS NOT NULL
+            AND EXISTS (SELECT FROM pg_constraint k JOIN pg_index i ON i.indexrelid=k.conindid
+                WHERE k.conrelid='flow_checkpoints'::regclass AND k.contype='u'
+                AND k.convalidated AND NOT k.condeferrable AND i.indisvalid
+                AND ARRAY(SELECT attname::text FROM unnest(k.conkey) WITH ORDINALITY u(num,ord)
+                    JOIN pg_attribute ON attrelid=k.conrelid AND attnum=num ORDER BY ord)
+                    = ARRAY['projection_name','projection_generation','partition_id'])
+            AND EXISTS (SELECT FROM pg_constraint k WHERE k.conrelid='flow_checkpoints'::regclass
+                AND k.contype='f' AND k.confrelid=k.conrelid AND k.convalidated AND k.confmatchtype='f'
+                AND ARRAY(SELECT attname::text FROM unnest(k.conkey) WITH ORDINALITY u(num,ord)
+                    JOIN pg_attribute ON attrelid=k.conrelid AND attnum=num ORDER BY ord)
+                    = ARRAY['projection_name','projection_generation']
+                AND ARRAY(SELECT attname::text FROM unnest(k.confkey) WITH ORDINALITY u(num,ord)
+                    JOIN pg_attribute ON attrelid=k.confrelid AND attnum=num ORDER BY ord)
+                    = ARRAY['name','generation'])",
     )
     .fetch_one(&mut *conn)
     .await

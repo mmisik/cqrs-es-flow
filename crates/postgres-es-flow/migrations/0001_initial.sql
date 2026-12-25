@@ -17,6 +17,14 @@
 -- The trigger that fills flow_log is installed on the (renamable) postgres-es events table
 -- by postgres_es_flow::install_capture, which calls flow_install_capture() below.
 
+-- Only an operator may extend the selected physical history on promotion.
+-- A logical restore discards the entire ancestry, even without xid rewrites.
+CREATE TABLE IF NOT EXISTS flow_read_generations (
+    ordinal bigint PRIMARY KEY,
+    generation uuid UNIQUE NOT NULL DEFAULT gen_random_uuid()
+);
+INSERT INTO flow_read_generations (ordinal) VALUES (1) ON CONFLICT DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS flow_log
 (
     position       bigserial   PRIMARY KEY,
@@ -52,8 +60,88 @@ CREATE TABLE IF NOT EXISTS flow_checkpoints
     attempts   integer     NOT NULL DEFAULT 0,
     last_error text,
     retry_at   timestamptz,
-    updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    -- The primary key serializes registration against ordered use of the same name.
+    partition_count integer,
+    routing_version integer,
+    generation bigint,
+    source_type text,
+    view_table text,
+    CONSTRAINT flow_projection_routing CHECK (
+        num_nonnulls(partition_count, routing_version, generation, source_type, view_table) = 0
+        OR (num_nonnulls(partition_count, routing_version, generation, source_type, view_table) = 5
+            AND name <> '' AND name NOT LIKE 'flow.%'
+            AND partition_count BETWEEN 1 AND 1024 AND routing_version = 1
+            AND generation > 0 AND source_type <> '' AND view_table <> ''
+            AND (partition_count = 1 OR (parked AND position = 0 AND tx = '0'::xid8)))
+    ),
+    partitions_ready boolean NOT NULL DEFAULT false,
+    projection_name text,
+    projection_generation bigint,
+    partition_id integer,
+    UNIQUE (name, generation),
+    UNIQUE (projection_name, projection_generation, partition_id),
+    FOREIGN KEY (projection_name, projection_generation)
+        REFERENCES flow_checkpoints (name, generation) MATCH FULL,
+    CONSTRAINT flow_partition_key CHECK (
+        (projection_name IS NULL AND partition_id IS NULL) OR
+        (projection_name IS NOT NULL AND partition_id IS NOT NULL
+         AND partition_id BETWEEN 0 AND 1023 AND partition_count IS NULL)
+    ),
+    projection_revision bigint,
+    event_types text[],
+    CONSTRAINT flow_projection_definition CHECK (
+        (partition_count IS NULL AND projection_revision IS NULL AND event_types IS NULL)
+        OR (partition_count IS NOT NULL AND projection_revision IS NOT NULL
+            AND projection_revision > 0 AND event_types IS NOT NULL)
+    )
 );
+
+-- Every generation has a permanent physical subscription. Only the serving
+-- generation has an epoch. Rollback publishes a new epoch, never a reused one.
+CREATE TABLE flow_projection_generations (
+    logical_name text NOT NULL CHECK (logical_name <> ''),
+    generation bigint NOT NULL,
+    subscription text NOT NULL UNIQUE,
+    active_epoch bigint CHECK (active_epoch > 0),
+    PRIMARY KEY (logical_name, generation),
+    FOREIGN KEY (subscription, generation) REFERENCES flow_checkpoints (name, generation)
+);
+CREATE UNIQUE INDEX flow_one_active_projection ON flow_projection_generations (logical_name)
+    WHERE active_epoch IS NOT NULL;
+
+-- Unsigned first 32 bits of SHA-256. int4send uses network byte order.
+CREATE FUNCTION flow_partition_v1(kind text, id text, buckets integer)
+RETURNS integer LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
+DECLARE
+    k bytea := convert_to(kind, 'UTF8');
+    i bytea := convert_to(id, 'UTF8');
+    d bytea;
+BEGIN
+    IF buckets NOT BETWEEN 1 AND 1024 THEN
+        RAISE EXCEPTION 'invalid partition count' USING ERRCODE = '22023';
+    END IF;
+    d := sha256(int4send(length(k)) || k || int4send(length(i)) || i);
+    RETURN ((get_byte(d,0)::bigint * 16777216 + get_byte(d,1) * 65536
+             + get_byte(d,2) * 256 + get_byte(d,3)) % buckets)::integer;
+END
+$$;
+
+-- Compare the entire sorted multiset, including duplicates and out-of-range IDs.
+CREATE FUNCTION flow_complete_partitions(ids integer[], buckets integer)
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT coalesce(ids = ARRAY(SELECT generate_series(0, buckets - 1)), false)
+$$;
+
+CREATE VIEW flow_partition_health AS
+SELECT c.partition_count, bool_and(c.partitions_ready AND
+       flow_complete_partitions(ARRAY(
+           SELECT p.partition_id FROM flow_checkpoints p
+            WHERE p.projection_name = c.name AND p.projection_generation = c.generation
+            ORDER BY p.partition_id), c.partition_count)) AS complete
+  FROM flow_checkpoints c WHERE c.partition_count > 1
+ GROUP BY c.partition_count;
+GRANT SELECT ON flow_partition_health TO PUBLIC;
 
 -- json -> jsonb for the capture copy. The postgres-es events table stores payload and metadata
 -- as json, which keeps the text verbatim; jsonb cannot represent a NUL (`\u0000`, SQLSTATE
@@ -458,8 +546,10 @@ CREATE TABLE IF NOT EXISTS flow_capture_tables
     registered_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
--- The captured events tables that exist: the registered ones, and every table with a
--- flow_log_capture trigger (enabled or not) calling this schema's function.
+-- A partitioned parent already reads all its children. Cloned triggers
+-- can be non-internal, causing redundant probes and permission failures
+-- for roles granted SELECT only on the parent. Keep explicit registrations
+-- and independent capture triggers, including disabled ones.
 CREATE OR REPLACE FUNCTION flow_captured_tables() RETURNS SETOF regclass
     LANGUAGE sql
     STABLE
@@ -473,7 +563,7 @@ SELECT DISTINCT rel
         SELECT t.tgrelid::regclass
           FROM pg_catalog.pg_trigger t
          WHERE t.tgfoid = 'flow_log_capture()'::regprocedure
-           AND NOT t.tgisinternal) AS all_tables
+           AND NOT t.tgisinternal AND t.tgparentid = 0) AS all_tables
  WHERE rel IS NOT NULL
 $$;
 
@@ -858,6 +948,24 @@ BEGIN
 END
 $$;
 
+-- flow_log_capture permits repeated command keys in the transaction that
+-- inserted them (one command can emit many events). A logical restore can
+-- leave a foreign flow_commands.tx equal to a live or future local writer.
+-- Retire only those top-level xids. Zero cannot identify a writer. Keep the
+-- key and recorded_at so deduplication and the retention window survive.
+CREATE OR REPLACE FUNCTION flow_rebase_commands() RETURNS void
+    LANGUAGE plpgsql
+    SET search_path FROM CURRENT
+AS
+$$
+DECLARE
+    local_snapshot pg_snapshot := pg_current_snapshot();
+BEGIN
+    UPDATE flow_commands SET tx = '0'::xid8
+     WHERE NOT pg_visible_in_snapshot(tx, local_snapshot);
+END
+$$;
+
 -- Rewrites the checkpoints and boundary snapshots once every group is done, and drops the work
 -- list. A checkpoint moves to the new id of the last restored row at or before it (START if
 -- there is none). Returns the number of checkpoints rewritten; 0 when there is no work list.
@@ -871,6 +979,12 @@ DECLARE
     v_rows bigint;
 BEGIN
     PERFORM pg_advisory_xact_lock(7380396448164246373);
+    -- Also cover a ledger restored without a log, or a previously rebased log.
+    -- This runs in the transaction that opens the restore gate. A failed finish
+    -- rolls it back along with the checkpoint and boundary changes.
+    PERFORM flow_rebase_commands();
+    DELETE FROM flow_read_generations;
+    INSERT INTO flow_read_generations (ordinal) VALUES (1);
     IF to_regclass('flow_rebase_rows') IS NULL THEN
         RETURN 0;
     END IF;
@@ -933,6 +1047,13 @@ CREATE TABLE IF NOT EXISTS flow_view_rows
     subscription text   NOT NULL,
     -- The row's version after that write.
     version      bigint NOT NULL,
+    projection_generation bigint,
+    partition_id integer,
+    CONSTRAINT flow_partition_owner CHECK (
+        (projection_generation IS NULL AND partition_id IS NULL) OR
+        (projection_generation IS NOT NULL AND partition_id IS NOT NULL
+         AND projection_generation > 0 AND partition_id BETWEEN 0 AND 1023)
+    ),
     PRIMARY KEY (view_table, view_id)
 );
 

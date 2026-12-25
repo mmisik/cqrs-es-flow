@@ -50,7 +50,7 @@ pub mod metric {
     pub const HANDLER_ACTIVE: &str = "flow_handler_active";
     /// Histogram: per-event handler seconds including failed calls, by `subscription`.
     pub const HANDLER_DURATION: &str = "flow_handler_duration_seconds";
-    /// Counts workflow steps by `saga`, `step`, and `outcome` (advanced|completed|failed|retry).
+    /// Counts stored workflow step results by `saga`, `step`, and `outcome` (advanced|completed|failed|retry).
     pub const STEPS: &str = "flow_saga_steps_total";
     /// Records workflow step duration in seconds by `saga` and `step`.
     pub const STEP_DURATION: &str = "flow_saga_step_duration_seconds";

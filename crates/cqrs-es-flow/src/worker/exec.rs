@@ -69,9 +69,9 @@ impl Subscription {
         failure: SubscriptionFailure<'_>,
     ) -> Result<FailureOutcome, FlowError> {
         match self.routing() {
-            Some(r) if r.count > 1 => {
+            Some(r) => {
                 store
-                    .record_partition_failure(self.name, r.generation, self.partition, at, failure)
+                    .record_projection_failure(self.name, r, self.partition, at, failure)
                     .await
             }
             _ => {
@@ -238,7 +238,31 @@ enum Pass {
     },
 }
 
+enum BatchStart {
+    Ready {
+        tx: Box<dyn SubscriptionTx>,
+        events: Vec<crate::log::LogEvent>,
+        filter: Option<crate::log::Filter>,
+    },
+    Stop(BatchKind),
+}
+
 impl Pass {
+    // A budget cut commits only part of the safe prefix. Resume at that exact cursor.
+    fn resume_after_cut(&mut self, last: LogPosition, consumed: usize) -> bool {
+        let Self::Recovery {
+            expected,
+            remaining,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        *expected = last;
+        *remaining = remaining.saturating_sub(consumed).max(1);
+        true
+    }
+
     /// How many events this pass reads.
     fn limit(&self, batch: usize) -> usize {
         match self {
@@ -323,36 +347,38 @@ impl Worker {
         loop {
             let mut progressed = false;
             for sub in subs {
-                // Preserve ordered drain semantics. A hot partition yields
-                // after one batch to every other partition.
                 let mut current = sub.clone();
-                let count = current.count();
-                loop {
-                    let outcome = self.process_batch(&current).await?;
-                    report.events_handled += outcome.handled;
-                    match outcome.kind {
-                        BatchKind::Progress { .. } => {
-                            progressed = true;
-                            if count == 1 {
-                                continue;
-                            }
-                        }
-                        BatchKind::Failed { parked } => {
-                            progressed |= outcome.handled > 0;
-                            if parked && !report.parked.iter().any(|n| n == sub.name) {
-                                report.parked.push(sub.name.to_owned());
-                            }
-                        }
-                        BatchKind::Idle | BatchKind::Blocked => {}
-                    }
-                    current.partition += 1;
-                    if current.partition >= count {
-                        break;
-                    }
+                for partition in 0..current.count() {
+                    current.partition = partition;
+                    progressed |= self.drain_partition(&current, report).await?;
                 }
             }
             if !progressed {
                 return Ok(());
+            }
+        }
+    }
+
+    // Drain ordinary subscriptions in order. A hot partition yields after one batch.
+    async fn drain_partition(
+        &self,
+        sub: &Subscription,
+        report: &mut TickReport,
+    ) -> Result<bool, FlowError> {
+        let mut progressed = false;
+        loop {
+            let outcome = self.process_batch(sub).await?;
+            report.events_handled += outcome.handled;
+            match outcome.kind {
+                BatchKind::Progress { .. } if sub.count() == 1 => progressed = true,
+                BatchKind::Progress { .. } => return Ok(true),
+                BatchKind::Failed { parked } => {
+                    if parked && !report.parked.iter().any(|n| n == sub.name) {
+                        report.parked.push(sub.name.to_owned());
+                    }
+                    return Ok(progressed || outcome.handled > 0);
+                }
+                BatchKind::Idle | BatchKind::Blocked => return Ok(progressed),
             }
         }
     }
@@ -540,96 +566,98 @@ impl Worker {
         }
     }
 
+    async fn open_batch(
+        &self,
+        sub: &Subscription,
+        pass: &Pass,
+        batch: usize,
+    ) -> Result<BatchStart, FlowError> {
+        let store = &self.inner.store;
+        let now = self.inner.clock.now();
+        let open = match sub.routing() {
+            Some(routing) if routing.count > 1 => {
+                store.begin_partition(sub.name, now, routing, sub.partition)
+            }
+            Some(routing) => store.begin_projection(sub.name, now, routing),
+            None => store.begin_subscription(sub.name, now),
+        };
+        let Some(mut tx) = open.await? else {
+            return Ok(BatchStart::Stop(BatchKind::Blocked));
+        };
+        if let Pass::Recovery {
+            expected, error, ..
+        } = pass
+            && tx.checkpoint() != *expected
+        {
+            release(tx).await;
+            Self::note_stale(sub, error);
+            return Ok(BatchStart::Stop(BatchKind::Blocked));
+        }
+        let events = match tx.read_batch(pass.limit(batch)).await {
+            Ok(events) => events,
+            Err(FlowError::OrderingViolation(message)) => {
+                // Any safe prefix was delivered by an earlier pass (or the loop turn
+                // before this one). Retrying cannot fix an ordering violation: park now.
+                let at = tx.checkpoint();
+                release(tx).await;
+                let parked = self.park_subscription(sub, at, &message).await?;
+                return Ok(BatchStart::Stop(if parked {
+                    BatchKind::Failed { parked: true }
+                } else {
+                    BatchKind::Blocked
+                }));
+            }
+            Err(e) => return Err(e),
+        };
+        if events.is_empty() {
+            release(tx).await;
+            sub.gauge(metric::SUBSCRIPTION_LAG).set(0.0);
+            return Ok(BatchStart::Stop(BatchKind::Idle));
+        }
+        // The filter is user code like the handler itself: a panic is charged to the
+        // first event of the batch, exactly like a failed handler call.
+        let filter = sub
+            .handler
+            .as_ref()
+            .map(|handler| std::panic::catch_unwind(AssertUnwindSafe(|| handler.filter())))
+            .transpose();
+        let Ok(filter) = filter else {
+            let at = tx.checkpoint();
+            release(tx).await;
+            metrics::counter!(metric::HANDLER_FAILURES, "subscription" => sub.name).increment(1);
+            let kind = self
+                .fail_subscription(sub, at, "handler filter panicked")
+                .await?;
+            return Ok(BatchStart::Stop(kind));
+        };
+        if let (Some(filter), Some(route)) = (&filter, sub.routing())
+            && (filter.aggregate_types().len() != 1
+                || !filter.aggregate_types().contains(&route.source)
+                || filter.event_types().iter().ne(route.event_types.iter()))
+        {
+            release(tx).await;
+            return Err(FlowError::Invalid(
+                "handler filter differs from registered projection".into(),
+            ));
+        }
+        Ok(BatchStart::Ready { tx, events, filter })
+    }
+
     async fn process_batch(&self, sub: &Subscription) -> Result<BatchOutcome, FlowError> {
         let cfg = &self.inner.config;
-        let store = &self.inner.store;
         let batch = cfg.subscription_batch.max(1);
         let mut pass = Pass::Normal;
         let mut handled_total = 0usize;
         let span = tracing::info_span!("flow.subscription_batch", subscription = sub.name);
         async {
             loop {
-                let now = self.inner.clock.now();
-                let open = match sub.routing() {
-                    Some(routing) if routing.count > 1 => {
-                        store.begin_partition(sub.name, now, routing, sub.partition)
-                    }
-                    Some(routing) => store.begin_projection(sub.name, now, routing),
-                    None => store.begin_subscription(sub.name, now),
-                };
-                let Some(mut tx) = open.await? else {
-                    return Ok(BatchOutcome {
-                        kind: BatchKind::Blocked,
-                        handled: handled_total,
-                    });
-                };
-                if let Pass::Recovery {
-                    expected,
-                    ref error,
-                    ..
-                } = pass
-                    && tx.checkpoint() != expected
-                {
-                    release(tx).await;
-                    Self::note_stale(sub, error);
-                    return Ok(BatchOutcome {
-                        kind: BatchKind::Blocked,
-                        handled: handled_total,
-                    });
-                }
-                let events = match tx.read_batch(pass.limit(batch)).await {
-                    Ok(events) => events,
-                    Err(FlowError::OrderingViolation(message)) => {
-                        // Any safe prefix was delivered by an earlier pass (or the loop turn
-                        // before this one). Retrying cannot fix an ordering violation: park now.
-                        let at = tx.checkpoint();
-                        release(tx).await;
-                        let parked = self.park_subscription(sub, at, &message).await?;
+                let (mut tx, events, filter) = match self.open_batch(sub, &pass, batch).await? {
+                    BatchStart::Ready { tx, events, filter } => (tx, events, filter),
+                    BatchStart::Stop(kind) => {
                         return Ok(BatchOutcome {
-                            kind: if parked {
-                                BatchKind::Failed { parked: true }
-                            } else {
-                                BatchKind::Blocked
-                            },
+                            kind,
                             handled: handled_total,
                         });
-                    }
-                    Err(e) => return Err(e),
-                };
-                if events.is_empty() {
-                    release(tx).await;
-                    sub.gauge(metric::SUBSCRIPTION_LAG).set(0.0);
-                    return Ok(BatchOutcome {
-                        kind: BatchKind::Idle,
-                        handled: handled_total,
-                    });
-                }
-                // The filter is user code like the handler itself: a panic is charged to the
-                // first event of the batch, exactly like a failed handler call.
-                let filter = match sub.handler.as_ref() {
-                    None => None,
-                    Some(handler) => {
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            handler.filter()
-                        })) {
-                            Ok(filter) => Some(filter),
-                            Err(_payload) => {
-                                let at = tx.checkpoint();
-                                release(tx).await;
-                                metrics::counter!(
-                                    metric::HANDLER_FAILURES,
-                                    "subscription" => sub.name
-                                )
-                                .increment(1);
-                                let kind = self
-                                    .fail_subscription(sub, at, "handler filter panicked")
-                                    .await?;
-                                return Ok(BatchOutcome {
-                                    kind,
-                                    handled: handled_total,
-                                });
-                            }
-                        }
                     }
                 };
                 // Per-event limits and the batch budget live in `handle_events`. The transaction
@@ -647,30 +675,15 @@ impl Worker {
                         metrics::counter!(metric::EVENTS_HANDLED, "subscription" => sub.name)
                             .increment(done.handled as u64);
                         let cut = done.consumed < events.len();
-                        match pass {
-                            Pass::Normal => {}
-                            Pass::Recovery {
-                                remaining, error, ..
-                            } => {
-                                if cut {
-                                    // The replay ran out of budget: the committed checkpoint
-                                    // is `last`, and the failing event is still
-                                    // `remaining - consumed` events away.
-                                    pass = Pass::Recovery {
-                                        expected: last,
-                                        remaining: remaining.saturating_sub(done.consumed).max(1),
-                                        error,
-                                    };
-                                    continue;
-                                }
-                                // Everything before the failing event is committed: `last` is
-                                // the checkpoint right before it, where the failure belongs.
-                                let kind = self.fail_subscription(sub, last, &error).await?;
-                                return Ok(BatchOutcome {
-                                    kind,
-                                    handled: handled_total,
-                                });
-                            }
+                        if cut && pass.resume_after_cut(last, done.consumed) {
+                            continue;
+                        }
+                        if let Pass::Recovery { error, .. } = &pass {
+                            let kind = self.fail_subscription(sub, last, error).await?;
+                            return Ok(BatchOutcome {
+                                kind,
+                                handled: handled_total,
+                            });
                         }
                         let full = cut || events.len() >= batch;
                         let lag = if full { events.len() as f64 } else { 0.0 };
@@ -1004,27 +1017,35 @@ impl Worker {
                     }
                 }
             };
-            let outcome = step_outcome(&step_record);
-            metrics::counter!(
-                metric::STEPS,
-                "saga" => meta.workflow.clone(),
-                "step" => meta.step.clone(),
-                "outcome" => outcome,
-            )
-            .increment(1);
             metrics::histogram!(
                 metric::STEP_DURATION,
                 "saga" => meta.workflow.clone(),
                 "step" => meta.step.clone(),
             )
             .record(started.elapsed().as_secs_f64());
-            match self
-                .inner
-                .store
-                .finish_step(claim, step_record, self.inner.clock.now())
-                .await
-            {
-                Ok(()) => tracing::debug!(outcome, "step finished"),
+            let mut outcome = step_outcome(&step_record);
+            let store = &self.inner.store;
+            let stored = store.finish_step(claim, step_record, self.inner.clock.now()).await;
+            // Only a definite rejection before any write permits replacing the
+            // decision. The original token still fences a concurrent takeover.
+            let stored = match stored {
+                Err(error @ FlowError::InvalidRemoteCommand(_)) => {
+                    let failed = StepRecord::Failed { error: error.to_string() };
+                    outcome = step_outcome(&failed);
+                    store.finish_step(claim, failed, self.inner.clock.now()).await
+                }
+                result => result,
+            };
+            match stored {
+                Ok(()) => {
+                    metrics::counter!(
+                        metric::STEPS,
+                        "saga" => meta.workflow.clone(),
+                        "step" => meta.step.clone(),
+                        "outcome" => outcome,
+                    ).increment(1);
+                    tracing::debug!(outcome, "step finished");
+                }
                 Err(FlowError::ClaimLost) => tracing::debug!("claim lost before the step result was stored"),
                 Err(e) => {
                     tracing::warn!(error = %e, "storing the step result failed; the lease will expire")

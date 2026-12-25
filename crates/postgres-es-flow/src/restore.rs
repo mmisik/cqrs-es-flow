@@ -36,7 +36,7 @@ pub struct RebaseReport {
 
 /// Makes a logically restored database usable: gives every restored `flow_log` row a
 /// transaction id of *this* cluster, in the old order, and rewrites the checkpoints and the
-/// workflows' boundary snapshots to match. With migration 0002, the final step also retires
+/// workflows' boundary snapshots to match. The final step also retires
 /// imported command transaction IDs that can collide with local writers. This check runs even
 /// when there is no log work and the report is `RebaseReport::default()`.
 ///

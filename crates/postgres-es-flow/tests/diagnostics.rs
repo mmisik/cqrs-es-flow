@@ -22,6 +22,15 @@ use tokio::sync::Notify;
 // SQLx drives each test on its own thread. No global recorder or shared labels across tests.
 #[derive(Default)]
 struct Reading(Mutex<f64>);
+impl metrics::CounterFn for Reading {
+    fn increment(&self, value: u64) {
+        *self.0.lock().unwrap() += value as f64;
+    }
+    fn absolute(&self, value: u64) {
+        let mut current = self.0.lock().unwrap();
+        *current = current.max(value as f64);
+    }
+}
 impl HistogramFn for Reading {
     fn record(&self, value: f64) {
         let mut max = self.0.lock().unwrap();
@@ -68,8 +77,7 @@ impl Recorder for Signals {
     fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
     fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
     fn register_counter(&self, k: &Key, _: &Metadata<'_>) -> Counter {
-        self.register(k);
-        Counter::noop()
+        Counter::from_arc(self.register(k))
     }
     fn register_gauge(&self, k: &Key, _: &Metadata<'_>) -> Gauge {
         Gauge::from_arc(self.register(k))
@@ -346,4 +354,132 @@ async fn hot_stream_signal_has_constant_cardinality(pool: PgPool) {
             ));
         }
     }
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn sampler_tracks_persistent_parks_across_workers(pool: PgPool) {
+    use cqrs_es_flow::store::FlowStore;
+    setup(&pool).await;
+    let observer = store(&pool);
+    let signals = Signals::default();
+    let _local = metrics::set_default_local_recorder(&signals);
+    let sample = || observer.sample_worker_metrics("sink", Utc::now());
+    assert_eq!(sample().await.unwrap().parked, None);
+    assert_eq!(
+        signals.value("flow_subscription_checkpoint_present", SUB),
+        0.
+    );
+    sqlx::query("INSERT INTO flow_checkpoints(name,parked) VALUES ('sink',true)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let progress = sample().await.unwrap();
+    assert_eq!(progress.handled, Some(LogPosition::START));
+    assert_eq!(progress.parked, Some(true));
+    assert_eq!(
+        signals.value("flow_subscription_checkpoint_present", SUB),
+        1.
+    );
+    assert_eq!(signals.value(metric::SUBSCRIPTION_PARKED, SUB), 1.);
+    store(&pool).resume_subscription("sink").await.unwrap();
+    assert_eq!(sample().await.unwrap().parked, Some(false));
+    assert_eq!(signals.value(metric::SUBSCRIPTION_PARKED, SUB), 0.);
+
+    sqlx::raw_sql(
+        "INSERT INTO flow_checkpoints(name,partition_count,routing_version,generation,source_type,
+        view_table,parked,partitions_ready,projection_revision,event_types)
+        VALUES ('parts',2,1,1,'Type','sink',true,true,1,'{}');
+        INSERT INTO flow_checkpoints(name,projection_name,projection_generation,partition_id,parked)
+        VALUES ('child1','parts',1,1,true), ('child0','parts',1,0,false)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let parts = || observer.sample_worker_metrics("parts", Utc::now());
+    let child = |id| {
+        signals.value(
+            metric::SUBSCRIPTION_PARKED,
+            &[("subscription", "parts"), ("partition", id)],
+        )
+    };
+    assert_eq!(parts().await.unwrap().parked, Some(true));
+    assert_eq!(child("0"), 0.);
+    assert_eq!(child("1"), 1.);
+    store(&pool).resume_partition("parts", 1, 1).await.unwrap();
+    assert_eq!(parts().await.unwrap().parked, Some(false));
+    assert_eq!(child("1"), 0.);
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn invalid_remote_commands_fail_once_without_counting_an_advance(pool: PgPool) {
+    use cqrs_es_flow::{
+        store::{FlowStore, WorkflowStatus},
+        workflow::RemoteCommand,
+    };
+    use flowfix::{Behavior, ProbeStarter, ProbeWorkflow, World, script};
+    let world = World::new(pool.clone()).await;
+    sqlx::raw_sql(include_str!("../src/shards/messages.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("CREATE TABLE flow_owners(owner text, generation bigint);
+        INSERT INTO flow_owners VALUES ('gshop',1);
+        INSERT INTO flow_message_routes VALUES ('gshop/1','A',true,1,'flow'),('gbilling/1','B',false,2,'flow')")
+        .execute(&pool).await.unwrap();
+    let signals = Signals::default();
+    let _local = metrics::set_default_local_recorder(&signals);
+    for (id, kind, size, reason) in [
+        ("empty", "", 1, "kind is empty"),
+        ("large", "charge", 65_536, "envelope exceeds"),
+    ] {
+        let workflow = ProbeWorkflow::new(script(move |_, _| {
+            Behavior::Remote(Box::new(RemoteCommand {
+                source: "gshop/1/order".into(),
+                target: "gbilling/1/order".into(),
+                kind: kind.into(),
+                payload: serde_json::json!("x".repeat(size)),
+                expires_at: None,
+                cause: None,
+            }))
+        }));
+        let worker = world
+            .builder()
+            .workflow(workflow)
+            .starter(ProbeStarter)
+            .build()
+            .unwrap();
+        world.place(id).await;
+        assert_eq!(world.tick(&worker).await.unwrap().steps_run, 1);
+        assert_eq!(world.tick(&worker).await.unwrap().steps_run, 0);
+        let instance = world
+            .instances("probe")
+            .await
+            .into_iter()
+            .find(|r| {
+                r.meta
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|err| err.contains(reason))
+            })
+            .unwrap();
+        assert_eq!(instance.meta.status, WorkflowStatus::Failed);
+        assert_eq!(instance.meta.attempts, 1);
+        assert_eq!(instance.meta.transitions, 0);
+        let history = world.store.history(instance.meta.id, 10).await.unwrap();
+        assert_eq!(history[0].kind, "step.failed");
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM flow_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let labels = |outcome| [("saga", "probe"), ("step", "Probe"), ("outcome", outcome)];
+    assert_eq!(signals.value(metric::STEPS, &labels("failed")), 2.);
+    assert!(
+        !signals
+            .keys()
+            .contains(&Key::from_parts(metric::STEPS, &labels("advanced")))
+    );
 }

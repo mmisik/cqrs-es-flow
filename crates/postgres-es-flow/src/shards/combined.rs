@@ -152,7 +152,7 @@ impl<'a, T, V: CombinedView> Combined<'a, T, V> {
         let store = self.router.stores.get(shard).ok_or_else(invalid)?;
         let batch = {
             let mut conn = store.pool().acquire().await?;
-            log::read_batch(&mut conn, after, limit, None).await?
+            log::read_batch(&mut conn, after, limit, None, None).await?
         };
         let Some(last) = batch.events.last() else {
             if let Some(reason) = batch.violation {

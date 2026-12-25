@@ -52,8 +52,9 @@ use crate::subscription::PgTx;
 ///
 /// Not batched: per event one `SELECT .. FOR UPDATE`, one ledger write and one row write.
 pub struct PgViewHandler<A, V> {
+    /// Definition checked on registration, delivery and publication.
+    pub(crate) routing: Option<ProjectionRouting>,
     /// The table name as stored in `flow_view_rows.view_table`.
-    routing: Option<ProjectionRouting>,
     table: String,
     select: String,
     insert: String,
@@ -122,52 +123,81 @@ where
             || A::TYPE.is_empty()
             || !(1..=1024).contains(&count)
             || generation <= 0
+            || V::REVISION <= 0
         {
             return Err(FlowError::Invalid("invalid projection registration".into()));
         }
-        let mut tx = pool.begin().await.map_err(FlowError::storage)?;
-        sqlx::query(
-            "INSERT INTO flow_checkpoints
-            (name,partition_count,routing_version,generation,source_type,view_table,parked)
-            VALUES ($1,$2,1,$3,$4,$5,$2 > 1) ON CONFLICT (name) DO NOTHING",
-        )
-        .bind(name)
-        .bind(count)
-        .bind(generation)
-        .bind(A::TYPE)
-        .bind(&self.table)
-        .execute(&mut *tx)
-        .await
-        .map_err(FlowError::storage)?;
-        let matches: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-            SELECT 1 FROM flow_checkpoints WHERE name=$1 AND partition_count=$2
-            AND routing_version=1 AND generation=$3 AND source_type=$4 AND view_table=$5)",
-        )
-        .bind(name)
-        .bind(count)
-        .bind(generation)
-        .bind(A::TYPE)
-        .bind(&self.table)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(FlowError::storage)?;
-        if !matches {
-            return Err(FlowError::Invalid(format!(
-                "conflicting registration for {name}"
-            )));
-        }
-        if count > 1 {
-            crate::partition::provision(&mut tx, name, generation, count).await?;
-        }
-        tx.commit().await.map_err(FlowError::storage)?;
-        self.routing = Some(ProjectionRouting {
+        let mut event_types = V::event_types().unwrap_or_default();
+        event_types.sort();
+        event_types.dedup();
+        let routing = ProjectionRouting {
             count,
             version: 1,
             generation,
             source: A::TYPE.into(),
             destination: self.table.clone(),
-        });
+            revision: V::REVISION,
+            event_types,
+        };
+        let mut tx = pool.begin().await.map_err(FlowError::storage)?;
+        let inserted = sqlx::query(
+            "INSERT INTO flow_checkpoints
+            (name,partition_count,routing_version,generation,source_type,view_table,
+             parked,projection_revision,event_types)
+            VALUES ($1,$2,$3,$4,$5,$6,$2 > 1,$7,$8) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(name)
+        .bind(count)
+        .bind(routing.version)
+        .bind(generation)
+        .bind(&routing.source)
+        .bind(&routing.destination)
+        .bind(routing.revision)
+        .bind(&routing.event_types)
+        .execute(&mut *tx)
+        .await
+        .map_err(FlowError::storage)?;
+        if inserted.rows_affected() == 1 {
+            // Serialize first registrations even if one spelling is schema-qualified.
+            sqlx::query(&format!(
+                "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
+                self.table
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(FlowError::storage)?;
+            let occupied: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT FROM {})
+                    OR EXISTS (SELECT FROM flow_checkpoints WHERE name<>$1
+                        AND to_regclass(view_table)=to_regclass($2))
+                    OR EXISTS (SELECT FROM flow_view_rows WHERE view_table=$2)",
+                self.table
+            ))
+            .bind(name)
+            .bind(&self.table)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(FlowError::storage)?;
+            if occupied {
+                return Err(FlowError::Invalid(
+                    "registered projections require a fresh view".into(),
+                ));
+            }
+        }
+        let row = sqlx::query(
+            "SELECT partition_count,routing_version,generation,source_type,view_table,
+                    projection_revision,event_types FROM flow_checkpoints WHERE name=$1 FOR UPDATE",
+        )
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(FlowError::storage)?;
+        crate::subscription::validate_routing(&row, &routing)?;
+        if count > 1 {
+            crate::partition::provision(&mut tx, name, generation, count).await?;
+        }
+        tx.commit().await.map_err(FlowError::storage)?;
+        self.routing = Some(routing);
         Ok(self)
     }
 
@@ -231,7 +261,10 @@ where
     }
 
     fn event_types(&self) -> Option<Vec<String>> {
-        V::event_types()
+        match &self.routing {
+            Some(r) => Some(r.event_types.clone()),
+            None => V::event_types(),
+        }
     }
 
     async fn handle(

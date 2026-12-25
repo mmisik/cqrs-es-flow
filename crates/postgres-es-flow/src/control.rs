@@ -138,6 +138,26 @@ pub(crate) async fn operate_in_transaction(
         row.try_get("db_now").map_err(storage)?
     };
 
+    // A replacement step could forget a late success or create a second
+    // charge. Retry preserves state and command IDs while invalidating the old claim.
+    if !matches!(action.operation, Operation::Retry)
+        && sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.flow_outbox') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage)?
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM public.flow_outbox WHERE instance_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?
+    {
+        return Err(FlowError::Invalid(
+            "remote workflow requires reconciliation, only retry is allowed".into(),
+        ));
+    }
+
     let (kind, mut detail, new_step): (&str, Value, Option<String>) = match action.operation {
         Operation::Retry => {
             if matches!(status.as_str(), "completed" | "cancelled") {
@@ -318,7 +338,7 @@ pub(crate) async fn history(
 }
 
 pub(crate) async fn history_page(
-    store: &PgFlowStore,
+    conn: impl sqlx::PgExecutor<'_>,
     subject: Uuid,
     after_id: Option<i64>,
     limit: usize,
@@ -331,7 +351,7 @@ pub(crate) async fn history_page(
     .bind(subject)
     .bind(after_id)
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-    .fetch_all(&store.pool)
+    .fetch_all(conn)
     .await
     .map_err(storage)?;
     rows.iter()

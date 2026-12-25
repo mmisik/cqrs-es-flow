@@ -49,6 +49,7 @@ struct ReadmeDoctests;
 mod control;
 mod diagnostics;
 mod forget;
+mod generation;
 pub mod install;
 mod log;
 mod partition;
@@ -77,6 +78,7 @@ pub use forget::{
     AggregateErasure, InstanceErasure, erase_aggregate, erase_event_metadata, erase_instance,
     forget_aggregate, tombstone_aggregate,
 };
+pub use generation::ProjectionSnapshot;
 pub use install::{CaptureOptions, install_capture};
 pub use partition::partition_v1;
 pub use prune::{PruneOptions, PruneReport, prune, prune_in_transaction};

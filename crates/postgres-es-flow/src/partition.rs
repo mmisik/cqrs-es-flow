@@ -95,7 +95,7 @@ pub(crate) async fn provision(
             .map_err(FlowError::storage)?;
     }
     let complete: bool = sqlx::query_scalar(
-        "SELECT count(*)=$3::integer AND max(partition_id)<$3 FROM flow_checkpoints
+        "SELECT flow_complete_partitions(array_agg(partition_id ORDER BY partition_id),$3) FROM flow_checkpoints
         WHERE projection_name=$1 AND projection_generation=$2",
     )
     .bind(name)

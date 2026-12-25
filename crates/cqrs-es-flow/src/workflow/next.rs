@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 /// One durable command between fixed owners. The store supplies the message
 /// ID from the workflow instance and transition (StepCtx::command_id).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RemoteCommand {
     /// Scoped aggregate ID on the workflow's home primary.
     pub source: String,
@@ -20,6 +21,15 @@ pub struct RemoteCommand {
     pub expires_at: Option<DateTime<Utc>>,
     /// Earlier message this command compensates, if any.
     pub cause: Option<uuid::Uuid>,
+}
+
+impl std::fmt::Debug for RemoteCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteCommand")
+            .field("expires_at", &self.expires_at)
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Marker: a state that may be entered with a timer (`Next::sleep`, `Next::until`, `Next::poll`).

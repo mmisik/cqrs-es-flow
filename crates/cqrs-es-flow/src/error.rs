@@ -27,6 +27,10 @@ pub enum FlowError {
     /// The request is invalid (unknown workflow name, operator advance outside the graph, ...).
     #[error("invalid: {0}")]
     Invalid(String),
+    /// A remote intent was rejected before any write. The worker may record
+    /// a failed step with the original claim. Never use for uncertain commits.
+    #[error("invalid remote command: {0}")]
+    InvalidRemoteCommand(String),
     /// The log would be delivered out of per-aggregate order (an event sorts before its
     /// predecessor, or the predecessor is missing). Returned by
     /// [`SubscriptionTx::read_batch`](crate::store::SubscriptionTx::read_batch) when the safe

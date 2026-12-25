@@ -46,7 +46,7 @@ SELECT b.position,
        p.position   AS prev_position
   FROM (SELECT l.*
           FROM flow_log l
-         WHERE (l.tx, l.position) > ($1::text::xid8, $2)
+         WHERE /*partition*/ (l.tx, l.position) > ($1::text::xid8, $2)
            AND l.tx < pg_snapshot_xmin(pg_current_snapshot())
          ORDER BY l.tx, l.position
          LIMIT $3) AS b
@@ -67,7 +67,7 @@ SELECT b.position,
 pub(crate) const PEEK_SQL: &str = "
 SELECT l.position
   FROM flow_log l
- WHERE (l.tx, l.position) > ($1::text::xid8, $2)
+ WHERE /*partition*/ (l.tx, l.position) > ($1::text::xid8, $2)
    AND l.tx < pg_snapshot_xmin(pg_current_snapshot())
  ORDER BY l.tx, l.position
  LIMIT 1";
@@ -180,8 +180,8 @@ pub(crate) fn read_batch_sql(limit: usize) -> String {
 /// Keep the count literal so even a generic plan matches its expression index.
 pub(crate) fn partition_sql(sql: &str, count: i32) -> String {
     sql.replace(
-        "WHERE (l.tx, l.position)",
-        &format!("WHERE flow_partition_v1(l.aggregate_type,l.aggregate_id,{count}) = $3 AND (l.tx, l.position)"),
+        "/*partition*/",
+        &format!("flow_partition_v1(l.aggregate_type,l.aggregate_id,{count}) = $3 AND"),
     )
 }
 
@@ -192,10 +192,15 @@ pub(crate) async fn read_batch(
     after: LogPosition,
     limit: usize,
     partition: Option<Partition>,
+    transfer: Option<&str>,
 ) -> Result<Batch, FlowError> {
     let mut sql = read_batch_sql(limit);
     if let Some(p) = partition {
         sql = partition_sql(&sql, p.count);
+    }
+    if transfer.is_some() {
+        let parameter = if partition.is_some() { "$4" } else { "$3" };
+        sql = sql.replace("b.erased,", &format!("b.erased, public.flow_transfer_skip(b.aggregate_type,b.aggregate_id,b.sequence,{parameter}) AS skip,"));
     }
     let mut query = sqlx::query(&sql)
         .bind(after.tx.to_string())
@@ -203,13 +208,25 @@ pub(crate) async fn read_batch(
     if let Some(p) = partition {
         query = query.bind(p.id);
     }
+    if let Some(name) = transfer {
+        query = query.bind(name);
+    }
     let rows = query.fetch_all(conn).await.map_err(FlowError::storage)?;
     let mut batch = Batch {
         events: Vec::with_capacity(rows.len()),
         violation: None,
     };
     for row in &rows {
-        let fetched = decode(row)?;
+        let mut fetched = decode(row)?;
+        if transfer.is_some() {
+            let Some(skip) = row
+                .try_get::<Option<bool>, _>("skip")
+                .map_err(FlowError::storage)?
+            else {
+                break;
+            };
+            fetched.event.erased |= skip;
+        }
         if let Some(message) = violation(&fetched) {
             batch.violation = Some(message);
             break;

@@ -44,7 +44,7 @@ SELECT NOT r.relispartition AND CASE WHEN r.relkind='r' THEN true ELSE
            )
            OR EXISTS (
                SELECT FROM pg_trigger t WHERE t.tgrelid=r.oid AND (t.tgtype & 1)=1
-               AND NOT t.tgisinternal AND (t.tgname='flow_log_capture' OR t.tgname LIKE 'flow_snap_lock_ins_%')
+               AND NOT t.tgisinternal AND (t.tgname IN ('flow_log_capture','flow_require_owner') OR t.tgname LIKE 'flow_snap_lock_ins_%')
                AND NOT EXISTS (
                    SELECT FROM pg_trigger child WHERE child.tgrelid=l.oid
                    AND child.tgparentid=t.oid AND child.tgenabled IN ('O','A')

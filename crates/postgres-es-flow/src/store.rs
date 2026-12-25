@@ -141,7 +141,7 @@ impl PgFlowStore {
         after_id: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, cqrs_es_flow::store::HistoryEntry)>, cqrs_es_flow::FlowError> {
-        crate::control::history_page(self, subject, after_id, limit).await
+        crate::control::history_page(&self.pool, subject, after_id, limit).await
     }
 
     /// Lock an instance in the caller's transaction for an owner-controlled operation.
@@ -226,10 +226,10 @@ impl FlowStore for PgFlowStore {
         ))
     }
 
-    fn record_partition_failure<'a>(
+    fn record_projection_failure<'a>(
         &'a self,
         name: &'a str,
-        generation: i64,
+        routing: &'a cqrs_es_flow::store::ProjectionRouting,
         partition: i32,
         at: LogPosition,
         failure: SubscriptionFailure<'a>,
@@ -239,7 +239,7 @@ impl FlowStore for PgFlowStore {
             name,
             at,
             failure,
-            Some((generation, partition)),
+            Some((routing, partition)),
         ))
     }
 

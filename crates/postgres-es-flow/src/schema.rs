@@ -30,33 +30,11 @@ pub struct Migration {
 ///
 /// The current baseline is for fresh databases. Earlier development schemas must be
 /// reprovisioned before applying it.
-pub const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        description: "initial",
-        sql: include_str!("../migrations/0001_initial.sql"),
-    },
-    Migration {
-        version: 2,
-        description: "restore_command_ids",
-        sql: include_str!("../migrations/0002_restore_command_ids.sql"),
-    },
-    Migration {
-        version: 3,
-        description: "projection_routing",
-        sql: include_str!("../migrations/0003_projection_routing.sql"),
-    },
-    Migration {
-        version: 4,
-        description: "partition_delivery",
-        sql: include_str!("../migrations/0004_partition_delivery.sql"),
-    },
-    Migration {
-        version: 5,
-        description: "capture_roots",
-        sql: include_str!("../migrations/0005_capture_roots.sql"),
-    },
-];
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    description: "initial",
+    sql: include_str!("../migrations/0001_initial.sql"),
+}];
 
 /// The transaction-level advisory lock key that serializes [`migrate`] across processes
 /// (`pg_advisory_xact_lock(key)`): the bytes of `"cqrsflow"`. An application that takes

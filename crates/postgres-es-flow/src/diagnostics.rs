@@ -20,6 +20,8 @@ pub struct WorkerProgress {
     pub readable: LogPosition,
     /// Last committed subscription checkpoint, or None before registration.
     pub handled: Option<LogPosition>,
+    /// Whether any active checkpoint is parked. None means missing or incomplete coverage.
+    pub parked: Option<bool>,
 }
 
 // Preserve xid8 ordering until after each LIMIT. Bound the skew probe regardless of log size.
@@ -33,7 +35,11 @@ WITH recent AS (
 )
 SELECT captured.tx::text AS captured_tx, captured.position AS captured_pos,
        readable.tx::text AS readable_tx, readable.position AS readable_pos,
-       c.tx::text AS handled_tx, c.position AS handled_pos,
+       c.tx::text AS handled_tx, c.position AS handled_pos, c.parked,
+       ARRAY(SELECT p.parked FROM flow_checkpoints parent JOIN flow_checkpoints p
+             ON p.projection_name=parent.name AND p.projection_generation=parent.generation
+             WHERE parent.name=$1 AND parent.partition_count>1 AND c.position IS NOT NULL
+             ORDER BY p.partition_id) AS partition_parks,
        coalesce($2::timestamptz, clock_timestamp()) AS sampled_at,
        least((SELECT min(run_at) FROM flow_sagas WHERE status IN ('ready','waiting')),
              (SELECT min(claimed_until) FROM flow_sagas WHERE status='running')) AS saga,
@@ -55,6 +61,8 @@ struct Sample {
     readable_pos: Option<i64>,
     handled_tx: Option<String>,
     handled_pos: Option<i64>,
+    parked: Option<bool>,
+    partition_parks: Vec<bool>,
     sampled_at: DateTime<Utc>,
     saga: Option<DateTime<Utc>>,
     deadline: Option<DateTime<Utc>>,
@@ -121,7 +129,22 @@ impl PgFlowStore {
             captured: position(row.captured_tx, row.captured_pos)?.unwrap_or(LogPosition::START),
             readable: position(row.readable_tx, row.readable_pos)?.unwrap_or(LogPosition::START),
             handled: position(row.handled_tx, row.handled_pos)?,
+            parked: row.parked,
         };
+        metrics::gauge!("flow_subscription_checkpoint_present", "subscription" => subscription)
+            .set(f64::from(progress.handled.is_some()));
+        // COVERAGE proves the IDs are exactly 0..count. Match the worker's
+        // partition labels so another worker's resume clears the same series.
+        let parked = cqrs_es_flow::worker::metric::SUBSCRIPTION_PARKED;
+        if row.partition_parks.is_empty() {
+            metrics::gauge!(parked, "subscription" => subscription)
+                .set(f64::from(progress.parked.unwrap_or(false)));
+        } else {
+            for (id, value) in row.partition_parks.into_iter().enumerate() {
+                metrics::gauge!(parked, "subscription" => subscription, "partition" => id.to_string())
+                    .set(f64::from(value));
+            }
+        }
         let handled = progress.handled.unwrap_or(LogPosition::START);
         metrics::gauge!("flow_horizon_blocked")
             .set(f64::from(progress.captured > progress.readable));

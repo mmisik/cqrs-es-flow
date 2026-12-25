@@ -43,6 +43,10 @@ pub struct ProjectionRouting {
     pub source: String,
     /// Projection destination.
     pub destination: String,
+    /// Application-defined projection revision.
+    pub revision: i64,
+    /// Sorted, distinct event names. Empty accepts all events from the source.
+    pub event_types: Vec<String>,
 }
 
 /// A flow store.
@@ -78,11 +82,12 @@ pub trait FlowStore: Send + Sync + 'static {
         Box::pin(async { Err(FlowError::Invalid("partition delivery unsupported".into())) })
     }
 
-    /// Records failure only against the specified generation, partition and cursor.
-    fn record_partition_failure<'a>(
+    /// Records failure only for the exact registered definition, partition and cursor.
+    /// A single-partition registration uses partition zero.
+    fn record_projection_failure<'a>(
         &'a self,
         _name: &'a str,
-        _generation: i64,
+        _routing: &'a ProjectionRouting,
         _partition: i32,
         _at: LogPosition,
         _failure: SubscriptionFailure<'a>,

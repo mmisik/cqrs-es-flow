@@ -202,12 +202,16 @@ async fn wrong_owner_parks_only_one_partition_then_replays_in_order(pool: PgPool
             [1, 2, 3, 4]
         );
     }
+    let registered_view = registered(&pool).await;
     for (generation, position) in [(7, first), (6, LogPosition::START)] {
         assert_eq!(
             store
-                .record_partition_failure(
+                .record_projection_failure(
                     "tally",
-                    generation,
+                    &ProjectionRouting {
+                        generation,
+                        ..registered_view.projection_routing().unwrap().clone()
+                    },
                     0,
                     position,
                     SubscriptionFailure::new("late", Utc::now(), RetryPolicy::default())
@@ -661,9 +665,9 @@ async fn partial_filtered_batch_does_not_cover_the_next_row_in_the_same_transact
     tx.advance(first).await.unwrap();
     tx.commit().await.unwrap();
     // A parked sibling already past the target must not mask this lag.
-    db.record_partition_failure(
+    db.record_projection_failure(
         "tally",
-        7,
+        route,
         (owner + 1) % 4,
         head,
         SubscriptionFailure::new("later", Utc::now(), RetryPolicy::default()).with_park_now(true),
@@ -677,4 +681,169 @@ async fn partial_filtered_batch_does_not_cover_the_next_row_in_the_same_transact
     ));
     worker(&pool, view).run_once().await.unwrap();
     wait(&pool, head).await;
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn registration_and_claim_reject_filter_or_revision_drift(pool: PgPool) {
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    struct Old;
+    impl View<Counter> for Old {
+        fn update(&mut self, _: &EventEnvelope<Counter>) {
+            panic!()
+        }
+    }
+    impl ProjectedView<Counter> for Old {
+        const SUBSCRIPTION: &'static str = "tally";
+        fn event_types() -> Option<Vec<String>> {
+            Some(vec!["Other".into()])
+        }
+    }
+    let _fixture = setup(&pool, "json").await;
+    let new = handler().register_partitions(&pool, 4, 7).await.unwrap();
+
+    assert!(
+        PgViewHandler::<Counter, Old>::new("tally_view")
+            .unwrap()
+            .register_partitions(&pool, 4, 7)
+            .await
+            .is_err()
+    );
+    let route = new.projection_routing().unwrap();
+    for change in [
+        "projection_revision=2",
+        "projection_revision=1,event_types=ARRAY['Other']",
+    ] {
+        sqlx::query(&format!(
+            "UPDATE flow_checkpoints SET {change} WHERE name='tally'"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(handler().register_partitions(&pool, 4, 7).await.is_err());
+        assert!(
+            store(&pool)
+                .begin_partition("tally", Utc::now(), route, 0)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn duplicate_child_cannot_cover_a_missing_partition(pool: PgPool) {
+    postgres_es_flow::migrate(&pool).await.unwrap();
+    let _fixture = setup(&pool, "json").await;
+    registered(&pool).await;
+    let key: String = sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint WHERE conrelid='flow_checkpoints'::regclass
+         AND contype='u' AND cardinality(conkey)=3",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "ALTER TABLE flow_checkpoints DROP CONSTRAINT {key}"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        postgres_es_flow::verify(&pool, "events", CaptureOptions::default()).await,
+        Err(postgres_es_flow::SchemaDrift::PartitionDelivery)
+    ));
+    sqlx::query("UPDATE flow_checkpoints SET partition_id=2 WHERE partition_id=3")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT complete FROM flow_partition_health")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    assert!(handler().register_partitions(&pool, 4, 7).await.is_err());
+    assert!(store(&pool).subscription("tally").await.unwrap().is_none());
+}
+
+#[sqlx::test(migrations = false)]
+async fn verifier_requires_partition_parent_key(pool: PgPool) {
+    postgres_es_flow::migrate(&pool).await.unwrap();
+    let _fixture = setup(&pool, "json").await;
+    let key: String = sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint WHERE conrelid='flow_checkpoints'::regclass
+         AND contype='f' AND confrelid=conrelid",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "ALTER TABLE flow_checkpoints DROP CONSTRAINT {key}"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        postgres_es_flow::verify(&pool, "events", CaptureOptions::default()).await,
+        Err(postgres_es_flow::SchemaDrift::PartitionDelivery)
+    ));
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn registration_requires_empty_destination_and_canonicalizes_filter(pool: PgPool) {
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    struct Filtered;
+    impl View<Counter> for Filtered {
+        fn update(&mut self, _: &EventEnvelope<Counter>) {}
+    }
+    impl ProjectedView<Counter> for Filtered {
+        const SUBSCRIPTION: &'static str = "filtered";
+        const REVISION: i64 = 3;
+        fn event_types() -> Option<Vec<String>> {
+            Some(vec!["Other".into(), "Counted".into(), "Other".into()])
+        }
+    }
+    let _fixture = setup(&pool, "json").await;
+    sqlx::query("INSERT INTO tally_view VALUES ('existing',1,'{}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let view = || PgViewHandler::<Counter, Filtered>::new("tally_view").unwrap();
+    assert!(view().register_partitions(&pool, 1, 1).await.is_err());
+    sqlx::query("DELETE FROM tally_view")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let registered = view().register_partitions(&pool, 1, 1).await.unwrap();
+    let routing = registered.projection_routing().unwrap();
+    assert_eq!(routing.revision, 3);
+    assert_eq!(routing.event_types, ["Counted", "Other"]);
+    let clear_definition = "UPDATE flow_checkpoints SET projection_revision=NULL,event_types=NULL WHERE name='filtered'";
+    let error = sqlx::query(clear_definition)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().constraint(),
+        Some("flow_projection_definition")
+    );
+    // Simulate schema damage and check that workers still fail closed.
+    sqlx::query("ALTER TABLE flow_checkpoints DROP CONSTRAINT flow_projection_definition")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(clear_definition).execute(&pool).await.unwrap();
+    assert!(view().register_partitions(&pool, 1, 1).await.is_err());
+    assert!(
+        store(&pool)
+            .begin_projection("filtered", Utc::now(), routing)
+            .await
+            .is_err()
+    );
+    assert!(
+        store(&pool)
+            .subscription("filtered")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

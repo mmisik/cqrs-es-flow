@@ -96,6 +96,11 @@ drift_test!(
     SchemaDrift::ChecksumMismatch { version: 1 }
 );
 drift_test!(
+    missing_generation_fence,
+    "DROP INDEX flow_one_active_projection",
+    SchemaDrift::ProjectionRouting
+);
+drift_test!(
     events_missing,
     "DROP TABLE events",
     SchemaDrift::EventsTableMissing { .. }

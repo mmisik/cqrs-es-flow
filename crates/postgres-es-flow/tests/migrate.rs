@@ -216,15 +216,10 @@ async fn migrate_is_idempotent_and_records_each_version_once(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn upgrade_repairs_old_restores_without_rewriting_local_commands(pool: PgPool) {
-    let baseline = &MIGRATIONS[0];
-    sqlx::raw_sql(baseline.sql).execute(&pool).await.unwrap();
+async fn restore_finish_retires_imported_ids_without_rewriting_local_commands(pool: PgPool) {
+    migrate(&pool).await.unwrap();
     sqlx::raw_sql(
-        "CREATE TABLE flow_schema_migrations (
-             version bigint PRIMARY KEY, description text NOT NULL, checksum bytea NOT NULL,
-             applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
-         );
-         INSERT INTO flow_checkpoints(name,position) VALUES ('ordered',123);
+        "         INSERT INTO flow_checkpoints(name,position) VALUES ('ordered',123);
          INSERT INTO flow_commands (aggregate_type, aggregate_id, command_id, tx)
          VALUES ('T', 'a', 'imported', (pg_current_xact_id()::text::bigint + 1000000000)::text::xid8),
                 ('T', 'a', 'local', pg_current_xact_id())",
@@ -232,19 +227,12 @@ async fn upgrade_repairs_old_restores_without_rewriting_local_commands(pool: PgP
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO flow_schema_migrations (version, description, checksum) VALUES (1, $1, $2)",
-    )
-    .bind(baseline.description)
-    .bind(Sha256::digest(baseline.sql.as_bytes()).to_vec())
-    .execute(&pool)
-    .await
-    .unwrap();
-
     let local = "SELECT xmin::text FROM flow_commands WHERE command_id = 'local'";
     let original: String = sqlx::query_scalar(local).fetch_one(&pool).await.unwrap();
-    migrate(&pool).await.unwrap();
-    assert_eq!(ledger_versions(&pool).await, all_versions());
+    sqlx::query("SELECT flow_rebase_finish()")
+        .execute(&pool)
+        .await
+        .unwrap();
     let after: String = sqlx::query_scalar(local).fetch_one(&pool).await.unwrap();
     assert_eq!(original, after);
     assert_eq!(count(&pool,"SELECT count(*) FROM flow_checkpoints WHERE name='ordered' AND position=123 AND partition_count IS NULL").await,1);
@@ -391,33 +379,11 @@ fn the_hidden_sqlx_migrator_matches_the_public_scripts() {
 ///
 /// The hash is over the UTF-8 bytes of the script, the same bytes the ledger's checksum covers
 /// (`sha256(convert_to(sql, 'UTF8'))` in `migrate`).
-const PINNED: &[(i64, &str, &str)] = &[
-    (
-        1,
-        "initial",
-        "ae3eb84498f997f8666d8e4313a5e104b72aad75dbe82f9d925a7b05c131595e",
-    ),
-    (
-        2,
-        "restore_command_ids",
-        "b19d1686144e94acf0a5a3e7a547a39aebcc9d7c1f0b8bb2bca938d2f10d24df",
-    ),
-    (
-        3,
-        "projection_routing",
-        "ff1c12f4433b4c37d77ff78acdb900dc94bed925d828a6a5a47dafa9b37a76a9",
-    ),
-    (
-        4,
-        "partition_delivery",
-        "6de256e28cacf4f94fa62bb3491605979df604aeb869a3abd51233179decc789",
-    ),
-    (
-        5,
-        "capture_roots",
-        "048308092bba4c1268beb745629a4749bb7765ec359b3f38be2bff4e53f34838",
-    ),
-];
+const PINNED: &[(i64, &str, &str)] = &[(
+    1,
+    "initial",
+    "b7890ff3d9cb74dd78fd3529a8485d01ded74d02098297bcbb00c20ea779c713",
+)];
 
 const FROZEN: &str = "A database stores the checksum it applied, and `migrate` refuses to \
     continue on a mismatch. An intentional pre-production baseline reset must update the pin \

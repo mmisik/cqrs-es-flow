@@ -304,6 +304,10 @@ pub trait ProjectedView<A: Aggregate>: View<A> {
     /// Subscription name. Stable: renaming it rebuilds the view from the start of the log.
     const SUBSCRIPTION: &'static str;
 
+    /// Bump for incompatible fold, row mapping or upcaster changes. Registered
+    /// projections require a fresh subscription and empty table on a change.
+    const REVISION: i64 = 1;
+
     /// Which view instance an event updates; `None` skips the event. Default: the aggregate id.
     fn view_id(event: &EventEnvelope<A>) -> Option<String> {
         Some(event.aggregate_id.clone())

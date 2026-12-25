@@ -436,6 +436,7 @@ pub enum Behavior {
     Hang(Duration),
     SleepFor(Duration),
     UntilAt(chrono::DateTime<chrono::Utc>),
+    Remote(Box<cqrs_es_flow::workflow::RemoteCommand>),
     Go,
 }
 
@@ -524,6 +525,11 @@ impl Workflow for ProbeWorkflow {
             }
             Behavior::SleepFor(d) => Ok(Next::sleep(state, d)),
             Behavior::UntilAt(at) => Ok(Next::until(state, at)),
+            Behavior::Remote(command) => Ok(Next::remote(
+                state,
+                *command,
+                ctx.now() + chrono::Duration::minutes(1),
+            )),
             Behavior::Go => Ok(Next::go(state)),
         }
     }
