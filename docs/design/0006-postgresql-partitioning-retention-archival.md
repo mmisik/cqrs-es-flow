@@ -1,9 +1,13 @@
 # Design 0006 — Phase 8 — PostgreSQL table partitioning, retention and archival
 
-**Status** [ ] Proposed · **Priority** High
+**Status** Layout evaluation complete. Keep ordinary tables and retain event
+and log history online. The remaining production checks below are deferred
+until storage, maintenance or recovery exceeds a measured budget. The
+archive rehearsal does not authorize removal.
 
-Expands [0004, tasks 6.8–6.9](0004-scaling-roadmap.md). Use 6.4 to identify
-which relations exceed storage, vacuum, backup or restore budgets.
+Expands [0004, tasks 6.8–6.9](0004-scaling-roadmap.md). Use the deployment's
+6.4 baseline to identify which relations exceed storage, vacuum, backup or
+restore budgets.
 
 ## Contract
 
@@ -23,7 +27,7 @@ on disposable copies only. Keep production event and log history online.
 
 ## A. Layout and maintenance
 
-- [ ] **8.1 — Account for growth and set budgets.** Measure heap, large
+- **8.1 — Account for growth and set budgets.** Measure heap, large
   values, indexes, dead tuples, WAL, replicas, backups and temporary migration
   space separately. Include the payload copy in `flow_log`, view ledgers,
   snapshots and workflow history. Record retention requirements by relation.
@@ -32,7 +36,7 @@ on disposable copies only. Keep production event and log history online.
   projected monthly growth with measured growth at two scales. Identify the
   first exceeded budget and the competing unpartitioned tuning option.
 
-- [ ] **8.2 — Prototype stream-local layouts.** Depends on 8.1. Provide
+- **8.2 — Prototype stream-local layouts.** Depends on 8.1. Provide
   optional consumer DDL for hash-partitioned events and snapshots. Preserve
   primary keys and parent-table access. Test each independently and together
   with [0003](0003-aggregate-snapshots.md), including the optional event guard.
@@ -42,7 +46,7 @@ on disposable copies only. Keep production event and log history online.
   Race duplicate sequences and concurrent replacements. Verify identical
   state, conflicts and committed row counts after rollback and restart.
 
-- [ ] **8.3 — Verify capture across the partition tree.** Depends on 8.2.
+- **8.3 — Verify capture across the partition tree.** Depends on 8.2.
   Extend the [installer](../../crates/postgres-es-flow/src/install.rs),
   [schema checks](../../crates/postgres-es-flow/src/verify.rs) and
   [snapshot checks](../../crates/postgres-es-flow/src/snapshot.rs). Inventory
@@ -54,7 +58,7 @@ on disposable copies only. Keep production event and log history online.
   writes with the runtime role. Missing children, disabled triggers and unsafe
   grants prevent activation. Reinstalling capture never duplicates a row.
 
-- [ ] **8.4 — Decide whether to partition the log.** Depends on 8.1. Compare
+- **8.4 — Decide whether to partition the log.** Depends on 8.1. Compare
   range and hash candidates against both unique keys, the `(tx, position)`
   index, [predecessor probes](../../crates/postgres-es-flow/src/log.rs),
   receipt lookup, erasure and restore. Document how each candidate would
@@ -65,7 +69,7 @@ on disposable copies only. Keep production event and log history online.
   ordering or recovery. A documented decision to keep the current table
   satisfies this task when no candidate meets the budgets and invariants.
 
-- [ ] **8.5 — Rehearse migration and rollback.** Depends on 8.3–8.4. Start
+- **8.5 — Rehearse migration and rollback.** Depends on 8.3–8.4. Start
   with a maintenance window, a consistent copy, stopped writers and workers,
   and a verified rollback point. Preserve sequence generators, indexes, grants,
   dependencies and trigger configuration. Prevent recapture of copied rows.
@@ -77,7 +81,7 @@ on disposable copies only. Keep production event and log history online.
 
 ## B. Retention and recovery
 
-- [ ] **8.6 — Bound routine pruning.** Depends on 8.1. Extend the
+- **8.6 — Bound routine pruning.** Depends on 8.1. Extend the
   [pruning guide and APIs](../../crates/postgres-es-flow/src/prune.rs) with a
   dry run, separate cutoffs and batch limits. Include manual redelivery,
   operator retry, outage and any outstanding message lifetime in the policy.
@@ -87,7 +91,7 @@ on disposable copies only. Keep production event and log history online.
   deadlines, retained IDs and their history. Repeating a completed pass at the
   same cutoff removes nothing further. Event and log row counts stay constant.
 
-- [ ] **8.7 — Build a history removal preflight.** Depends on 8.4 and 8.6.
+- **8.7 — Build a history removal preflight.** Depends on 8.4 and 8.6.
   Evaluate event history and log history separately. Inventory full replay,
   new subscriptions, every active and parked checkpoint, predecessor reads,
   pending wait scans, receipts, backfill, lineage and erasure. Account for
@@ -98,7 +102,7 @@ on disposable copies only. Keep production event and log history online.
   required predecessor. Demonstrate that a snapshot or a high checkpoint
   alone never permits deletion. Recheck a stale plan and refuse it.
 
-- [ ] **8.8 — Export verifiable archives and track erasure.** Depends on 8.7.
+- **8.8 — Export verifiable archives and track erasure.** Depends on 8.7.
   Define a versioned manifest with database lineage, consistent export boundary,
   source schema, ordered segment IDs, counts, checksums and stream coverage.
   Preserve transaction grouping, metadata and erased markers. Publish the
@@ -109,7 +113,7 @@ on disposable copies only. Keep production event and log history online.
   reordered or corrupted segments and unavailable keys. Race export with
   erasure. Refuse recovery if the latest erasure record cannot be verified.
 
-- [ ] **8.9 — Prove restore and publish the decision.** Depends on 8.5, 8.8
+- **8.9 — Prove restore and publish the decision.** Depends on 8.5, 8.8
   and 8.10–8.11. Restore archive plus online remainder into an isolated cluster. Apply
   [logical restore rules](../../crates/postgres-es-flow/src/restore.rs),
   reconcile erasures, expire invalid receipts and replay from the first
@@ -131,7 +135,7 @@ on disposable copies only. Keep production event and log history online.
   command succeeds. Test a future ID, an upgrade from the unchanged baseline
   and repeated restore completion without rewriting already repaired rows.
 
-- [ ] **8.11 — Resume an archive after losing the export snapshot.** Depends
+- **8.11 — Resume an archive after losing the export snapshot.** Depends
   on 8.8. Persist the export identity, source lineage, snapshot boundary,
   verified segments and continuation point. Distinguish a worker restart
   with a live snapshot from loss of the exporting session. If the original
@@ -143,18 +147,71 @@ on disposable copies only. Keep production event and log history online.
   Compare with a consistent reference at the declared boundary, accounting
   for subsequent erasure. Reject mixed snapshots, gaps and overlapping rows.
 
-## Verification record
+## Optional consumer DDL
 
-8.10 is covered by [migration 0002](../../crates/postgres-es-flow/migrations/0002_restore_command_ids.sql),
-the [restore regressions](../../crates/postgres-es-flow/tests/restore.rs) and
-the [upgrade test](../../crates/postgres-es-flow/tests/migrate.rs). On 2026-12-17,
-the working tree passed the 39 migration, verification and restore tests on
-each of PostgreSQL 13–17. The collision test accepted a duplicate on the
-baseline and rejected it with `FLW01` after the upgrade.
+For a new empty consumer schema, append the following clause to the
+ordinary events or snapshot table definition after its closing parenthesis.
+Retain the primary key `(aggregate_type, aggregate_id, sequence)` for events
+or `(aggregate_type, aggregate_id)` for snapshots.
 
-```sh
-cargo test -p postgres-es-flow --all-features --test migrate --test verify --test restore
+```sql
+PARTITION BY HASH (aggregate_type, aggregate_id);
 ```
 
-Remaining qualification is pending. Attach the revision, per-layout decisions,
-plans, growth estimates, migration rehearsal, pruning tests and restore evidence.
+Create all leaves before installing triggers or allowing writes. This
+example uses four partitions for both tables. Remove an entry from the
+array for an ordinary table. Set the modulus to 16 for the larger layout.
+
+```sql
+DO $$
+DECLARE
+    parent_name text;
+    parts constant integer := 4;
+BEGIN
+    FOREACH parent_name IN ARRAY ARRAY['events', 'aggregate_snapshots'] LOOP
+        FOR i IN 0..parts-1 LOOP
+            EXECUTE format(
+                'CREATE TABLE %I PARTITION OF %I FOR VALUES WITH (MODULUS %s, REMAINDER %s)',
+                parent_name || '_p' || i, parent_name, parts, i);
+        END LOOP;
+    END LOOP;
+END $$;
+```
+
+Use a dedicated DDL owner and a trusted schema. Grant the runtime role its
+normal parent and Flow permissions. Do not grant leaf writes, ownership,
+trigger management, table maintenance or schema creation. Install capture
+and the optional snapshot guard on the parent. Partition management
+requires a new offline rehearsal. Never treat a detached child as an archive.
+
+## Offline cutover and recovery
+
+1. Follow the [migration procedure](../../crates/postgres-es-flow/README.md#migrations)
+   for the current baseline. Inventory grants, dependent views, foreign
+   keys, policies, indexes, defaults, sequences, triggers and owner roles.
+   The fixture uses plain consumer tables with no external dependencies.
+   `LIKE INCLUDING ALL` and renaming alone cannot transfer all of these.
+2. Stop writers, workers and snapshot maintenance. Take a consistent backup
+   of all application and Flow relations and test recovery. Set site-specific
+   disk and outage limits. Abort before switching if the copy will not fit.
+3. In one transaction set lock and statement timeouts, lock the source
+   tables in a fixed order, create the destination and copy via its parent
+   without capture. Compare the entire source and copy, including stream
+   sequences and snapshot contents. Keep the existing log and generators.
+4. Switch names, rebuild dependencies and grants, reinstall capture with
+   backfill and the same options, and reinstate the intended guards. Expect
+   zero newly copied log rows for a previously complete log. Backfill can
+   consume sequence numbers even on conflicts. Accept gaps and never rewind
+   sequences. Roll back on any mismatch or budget overrun.
+5. Before reopening traffic, verify both schemas and reconcile event keys,
+   log payloads, receipts, pending work, snapshot state and erasures.
+   Monitor lock waits, WAL, free disk, dead tuples, capture failures and
+   replica lag. Test a new append through the runtime role.
+6. Before commit, roll back the transaction. After commit, pause again
+   and reverse-copy the **current** parents into ordinary tables with the
+   same checks. A stale pre-switch backup alone would lose later commands
+   and revive erasures. For logical recovery follow the [restore guide](../../crates/postgres-es-flow/README.md)
+   and rebase before resuming. Keep the parent-only receipt checks in place.
+
+See the [PostgreSQL test drivers](../../tests/topology/README.md) and
+[benchmark results](../../BENCHMARKS.md).

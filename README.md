@@ -196,7 +196,8 @@ test suite. See the [changelog](CHANGELOG.md).
 For long event streams, enable the `snapshot` feature on `postgres-es-flow` and derive
 `Snapshot` from `cqrs-es-flow-snapshot`. The [runnable example](crates/postgres-es-flow/examples/snapshots.rs)
 shows how to provision the table, replace or discard a snapshot and switch back to event-only
-replay. See [design 0003](docs/design/0003-aggregate-snapshots.md) for the contract and benchmarks.
+replay. See [design 0003](docs/design/0003-aggregate-snapshots.md) for the contract and
+[benchmark results](BENCHMARKS.md) for measured trade-offs.
 
 ```sh
 docker compose up -d                       # Postgres 16 (PG_VERSION=13|14|15|17 to switch)

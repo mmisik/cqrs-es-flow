@@ -98,3 +98,44 @@ cargo test -p checkout
   (see `tests/mem.rs`).
 * **Names.** The public API says workflow, event handler and worker. Storage keeps the older
   vocabulary on purpose: the workflow table is `flow_sagas`, and `tests/postgres.rs` queries it.
+
+## Local checkout on fixed shards
+
+Run `python -B tests/topology/shards.py 16 --local-checkout` from the repository
+root. [The test](tests/postgres/local.rs) builds a `PgApp::from_store` and
+`shard_worker` per verified primary. Order and Payment share the same scoped
+key, for example `gnorth/7/42`. Their aggregate types distinguish the streams.
+The payment hint and lookup use that same key. Ordinary single-store workers
+retain the `pay-` prefix. Keep one convention throughout a deployment.
+
+## Two-primary checkout
+
+From the repository root run `python tests/topology/shards.py 16 --checkout`
+with Docker and the postgres:16-alpine image cached. The drill restarts
+the two checkout primaries between [test phases](tests/split.rs). A third
+primary exercises [destination isolation](tests/split/qualification.rs).
+See the [recovery procedure](../../crates/postgres-es-flow/README.md#stopped-recovery-for-fixed-histories)
+before restoring messaging data.
+The ordinary checkout still runs entirely in one store.
+
+[SplitCheckout](src/split.rs) reserves stock on A. Its next step writes
+a charge request to the outbox and saves the expected message ID in
+`Waiting`. B records a simulated billing event and its reply in one
+transaction. The order and payment keys for local order `late` are
+`gshop/1/late` and `gbilling/1/late`. A charge carries the cents as a JSON
+number. A refund repeats the amount and identifies the original charge.
+Billing checks the workflow, step, group pair, local ID, amount and charge
+identity. A zero amount demonstrates refusal.
+
+The home workflow checks replies once a second. If it sees success before
+the deadline it persists `Confirm` before sending the local command. At
+timeout it persists `Cancel` and releases stock. `Reconcile` keeps polling
+while the charge is uncertain. A late success creates a separately keyed
+refund. The workflow completes only after refund success or evidence
+that no charge occurred. A refused refund needs manual reconciliation.
+
+The [crash drill](tests/split.rs)
+uses a manual home clock and the destination's database clock for admission.
+It does not contact a payment provider. Register this workflow and starter
+alone for these orders. The ordinary checkout and its expiry scheduler
+would compete with the split workflow for the same orders.

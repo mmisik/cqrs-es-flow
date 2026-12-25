@@ -10,6 +10,96 @@ The five workspace libraries share a version and are released together.
 
 ### Added
 
+* [Transfer retirement](crates/postgres-es-flow/README.md#retiring-transfer-artifacts)
+  adds a dry run, retention checks, retryable cleanup by transfer UUID and
+  verification of a quiescent restore against independently retained evidence.
+
+* [Repeated shared transfers](crates/postgres-es-flow/README.md#repeated-transfers)
+  support stopped and online moves of one workflow group on a fixed pair.
+  Message endpoints can separate and rejoin while preserving delivery evidence.
+  After rollback, operators can start a fresh move at the same generation.
+  Upgrade all coordinators together before using this retry path.
+  Fresh shared guards are required.
+
+* [Combined failure qualification](BENCHMARKS.md#storage-shards-and-recovery)
+  exercises promotion, interrupted delivery and repeated online moves
+  with workflows and messages. The report checks pending age across
+  both primaries and reconciles final message and effect counts.
+
+* [Online transfers](crates/postgres-es-flow/README.md#online-transfer-on-shared-primaries)
+  keep the source writable during a resumable copy. Operators can bound
+  retained images, batch size, transfer rate and cutover preparation time.
+
+* [Stopped transfers](crates/postgres-es-flow/README.md#stopped-transfer-on-shared-primaries)
+  can fence a group on shared primaries and resume an isolated copy with
+  a verified manifest. Translation preserves event visibility, command
+  deduplication and shared subscription coverage. Operators can roll back
+  before grant or recover forward into a new ownership generation.
+
+* [Ownership authority](crates/postgres-es-flow/README.md#ownership-authority-and-fencing)
+  fences writes and claims for a dedicated pair of primaries. Two durable
+  witnesses support recovery after interrupted publication or an older
+  control backup. Data transfer remains separate.
+
+* [Fixed placement](crates/postgres-es-flow/README.md#fixed-shard-routing)
+  now supports a process connection budget, required snapshot checks,
+  fenced maintenance and scoped operator actions and history pages.
+  Reprovision the optional shard schema. Use the routed stream ID for waits
+  and deadline owners. See the [local checkout](examples/checkout/README.md#local-checkout-on-fixed-shards).
+
+* [Shard receipts](crates/postgres-es-flow/README.md#shard-receipts-and-combined-projections)
+  expose ownership and history before resolution. Routed sends check live
+  placement and incomplete capture. Preserve the canonical `s2:` wire string
+  exactly when transporting a token.
+
+* Nested shard targets and [combined queries](crates/postgres-es-flow/README.md#combined-queries-on-a-primary-or-standby)
+  over multiple projections in one primary or physical standby snapshot.
+  Exhaustive matches on `Target` must now handle `All`.
+
+* Fixed shard imports now invalidate and replay one source after erasure
+  or redaction. Use [guarded reads and recovery](crates/postgres-es-flow/README.md#erasure-and-recovery-of-combined-views)
+  and reprovision the optional shard and combined schemas.
+
+* Opt-in PostgreSQL [receipts across promotion](crates/postgres-es-flow/README.md#receipts-across-promotion)
+  with an independent routing authority. Fixed shard receipts now require
+  the `s2:` envelope. Reprovision the unreleased baseline for the new
+  generation table.
+
+* Online PostgreSQL projection publication and rollback with
+  `PgViewHandler::publish_generation` and `PgFlowStore::projection_snapshot`.
+  See the [generation guide](crates/postgres-es-flow/README.md#online-generation-switching).
+
+* Opt-in cross-shard workflow commands with transactional outbox and inbox,
+  durable replies and a two-primary checkout recovery example. Dispatch
+  now limits concurrency per destination and stops after twelve claims.
+  Inspect exhausted messages and grant individual retries with `pending`
+  and `redrive`. Existing messaging installations need the
+  [ledger upgrades](crates/postgres-es-flow/README.md#durable-commands-between-fixed-shards).
+  After sending a remote command, operator retry preserves the decision.
+  Restart, advance and termination are blocked. Stopped recovery verifies
+  a separately retained inbox seal. Completed commands can be retired
+  without making their identities reusable.
+* Snapshot receivers can append events and update snapshots inside the inbox
+  transaction with `PgSnapshotRepository::append_in_transaction`.
+* Shard-scoped receipts, tokens and combined projection waits with transactional
+  per-source cursors on the destination primary.
+* Opt-in fixed PostgreSQL shard routing for new deployments, with scoped
+  stream IDs, verified primaries and ownership checks on event writes.
+* Opt-in PostgreSQL `reads::PgReadRouter` for relaxed and checkpoint-verified
+  physical standby queries with deadline-bounded primary fallback.
+  See the [replication drill](tests/topology/replica.py).
+
+* PostgreSQL stream table [layout rehearsals](docs/design/0006-postgresql-partitioning-retention-archival.md#optional-consumer-ddl).
+  Verification now rejects unsafe or incomplete hash trees, unsupported
+  partition layouts and partitioned logs. The baseline keeps receipt
+  checks on parent tables when PostgreSQL clones capture triggers.
+
+* Opt-in `PgViewHandler::register_partitions` and matching Rust and SQL stream routing.
+  Registration pins the event filter and projection revision.
+  Multi-partition views now run with independent checkpoints, retries, parking,
+  status and resume. Logical consistency waits and worker diagnostics use
+  the minimum coverage of all active partitions. Idle partitions advance
+  after checking the readable log for pending events.
 * Opt-in aggregate snapshot policy crate `cqrs-es-flow-snapshot`, `#[derive(Snapshot)]` macro in
   `cqrs-es-flow-derive`, and `SnapshotEventStore` implementing `cqrs_es::EventStore` with
   differential tail replay, cache-miss fallback, bounded privacy-safe telemetry hooks, and
@@ -17,23 +107,30 @@ The five workspace libraries share a version and are released together.
 * Optional `snapshot` feature on `postgres-es-flow` providing `PgSnapshotRepository`,
   `pg_snapshot_store` / `pg_snapshot_cqrs`, consumer-owned `SNAPSHOTS_DDL` (`aggregate_snapshots`
   keyed by `(aggregate_type, aggregate_id)`), `verify_snapshot_table`, and transaction-aware
-  `discard_snapshot_in_transaction` / `force_replace_snapshot_in_transaction`. Existing
-  event-only consumers and `0001_initial.sql` remain unchanged.
+  `discard_snapshot_in_transaction` / `force_replace_snapshot_in_transaction`. Event-only
+  consumers can leave snapshots disabled.
 * `WorkerBuilder::on_tick` observes completed live subscription and due-queue loop passes,
   with loop identity and outcomes for progress, idle, blocking, failures, and saturation.
 
 ### Changed
+
+* `FlowStore::record_projection_failure` replaces `record_partition_failure`.
+  Registered workers pass the complete definition even for count one.
 
 * Squashed the PostgreSQL migrations into `0001_initial.sql`. Reprovision development
   databases created with the previous baseline before running `migrate` or `verify`.
 
 ### Fixed
 
+* PostgreSQL write receipts reject partial capture of a multi-event write.
+  Fenced retries also check the original command after later appends.
+  Reprovision development databases to pick up the revised baseline.
+* The PostgreSQL read router refuses local reads during logical restore.
+
 * Require `serde_json` 1.0.157 or later to address RUSTSEC-2026-0649, RUSTSEC-2026-0650
   and RUSTSEC-2026-0659. The lockfile replaces the yanked Serde 1.0.229 packages with 1.0.230.
 * PostgreSQL logical restores now prevent imported command transaction IDs from
-  admitting duplicate events. Apply migration `0002_restore_command_ids.sql` to
-  upgrade the consolidated baseline and repair earlier restores. Run
+  admitting duplicate events. Run
   `rebase_after_logical_restore` after every logical restore, even with no log work.
 
 ## [0.2.3] - 2026-12-03

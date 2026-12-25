@@ -1,6 +1,6 @@
 # Design 0003 — Phase 5 — Aggregate snapshots and differential replay
 
-**Status** [ ] Local verification passed. Task 5.8 awaits the published revision and its green CI run.
+**Status** [x] Complete. All eight [CI jobs](https://github.com/mmisik/cqrs-es-flow/actions/runs/50549734284) passed.
 
 ## Contract
 
@@ -152,7 +152,7 @@ struct Discount { /* ... */ }
   most 0 and 99 events replayed per normal load. Report latency, bytes
   written and contention separately from write counts.
 
-- [ ] **5.8 — Deliver the consumer contract.** Depends on 5.7. Document
+- [x] **5.8 — Deliver the consumer contract.** Depends on 5.7. Document
   imports, feature flags, constructor, DDL, invalidation, privacy hooks and
   fallback to event-only mode in a runnable example. Update crate docs and
   changelog. Run the [CI matrix](../../.github/workflows/ci.yml) including
@@ -189,11 +189,10 @@ Observed against `cqrs-es 0.5.0`, `postgres-es 0.5.0`, `sqlx 0.8.6`, PostgreSQL 
 
 ### Consumer handoff (5.8)
 
-The [snapshot implementation](https://github.com/mmisik/cqrs-es-flow/commit/e899d2c8602cc19ae29d1f07029369ee8bb62ba3)
-is included in `93dfe5d9084dc8cc283e5f77ae9125e83d1a0d4e`. Its
-[CI run](https://github.com/mmisik/cqrs-es-flow/actions/runs/50061272201) passed lint, Rust 1.88
-and PostgreSQL 13–17. The dependency check failed. Record the full revision and link to
-the green run here after publishing the dependency fix.
+**Tested consumer revision** [`5eb6abc8ef9b5b3d563ce204becb793d8be06c7a`](https://github.com/mmisik/cqrs-es-flow/commit/5eb6abc8ef9b5b3d563ce204becb793d8be06c7a)
+includes the snapshot implementation and the dependency and index test fixes.
+[GitHub Actions](https://github.com/mmisik/cqrs-es-flow/actions/runs/50549734284) passed
+lint, cargo-deny, Rust 1.88 and the workspace tests on PostgreSQL 13 through 17.
 
 - `cargo deny --locked check` (cargo-deny 0.22.3) passed advisories, bans, licenses and sources
   with Serde 1.0.230 and serde_json 1.0.157. No policy exceptions were added.
@@ -221,27 +220,4 @@ the green run here after publishing the dependency fix.
   1 benchmark, 5 schema and query-plan, and 33 adapter tests. The 16.11 full run preceded
   the UPDATE test correction, so its five schema and plan tests were rerun separately.
 
-### Original implementation measurements
-
-- **Working tree base revision:** `8d1dd213feafc5970add878cd9437a852cd2c29d` before the snapshot commit.
-- **Versions:** `rustc 1.96.0 (ac68faa20 2026-05-25)`, `cqrs-es 0.5.0`, `postgres-es 0.5.0`, `sqlx 0.8.6`, PostgreSQL `16` (`postgres:16-alpine`).
-- **Commands & test counts:**
-  - `cargo fmt --all --check` — passed.
-  - `cargo test -p postgres-es-flow --no-run` (default features) — passed.
-  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features` — passed.
-  - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features` — passed.
-  - `cargo check -p cqrs-es-flow-snapshot --no-default-features` / `cqrs-es-flow --no-default-features` / `postgres-es-flow --no-default-features` — passed.
-  - `DATABASE_URL=postgres://flow:flow@localhost:5432/flow cargo test --offline --locked --workspace --all-features --no-fail-fast --quiet` — `633` passed, `0` failed, `11` ignored doctests (`19` `checkout`, `251` `cqrs-es-flow`, `16` `cqrs-es-flow-derive`, `17` `cqrs-es-flow-snapshot`, `308` `postgres-es-flow`, and `22` doctests including `1` compile-fail doctest).
-  - With the same `DATABASE_URL`, `cargo test --offline --locked --all-features -p postgres-es-flow --test snapshots -- guard_` passed five consecutive runs of the five guard regressions, including mixed writers, frozen inserts, incompatible ahead-of-head rows, concurrent repair and skipped inserts.
-  - `DATABASE_URL=postgres://flow:flow@localhost:5432/flow cargo test -p postgres-es-flow` (default features, `--target-dir target/default-features-check`) — `269` unit/integration tests + `5` doctests (`274` total) passed, `0` failed, `2` ignored doctests.
-  - `DATABASE_URL=postgres://flow:flow@localhost:5432/flow cargo run -p postgres-es-flow --all-features --example snapshots` — passed.
-  - Offline throwaway consumer build (`Cargo.toml`, `Cargo.lock`, and `crates/` copied to `/tmp`): `cargo check --offline` — passed.
-- **Benchmark results (`snapshot_bench` on local Docker PostgreSQL 16; logical JSON payload vs. envelope-encoded JSON bytes reported separately from physical `pg_total_relation_size` bytes):**
-  - Fixed-size aggregate (1,000 single-event commands from empty state, plus 4-worker contention check):
-    - `event_only`: `1000` events, `0` snapshots, `499500` replayed (`max 999`), `0` payload / `0` encoded bytes, physical `events` `212992` B / `aggregate_snapshots` `16384` B, `4268.0` ms (`p50 4202` µs, `p95 7458` µs), `83` contention conflicts.
-    - `interval_1`: `1000` events, `1000` snapshots, `0` replayed (`max 0`), `27247` payload / `83247` encoded bytes written, physical `events` `229376` B / `aggregate_snapshots` `32768` B, `2035.4` ms (`p50 1982` µs, `p95 2377` µs), `60` contention conflicts.
-    - `interval_100`: `1000` events, `10` snapshots, `49500` replayed (`max 99`), `276` payload / `836` encoded bytes written, physical `events` `229376` B / `aggregate_snapshots` `32768` B, `2781.8` ms (`p50 2692` µs, `p95 3535` µs), `67` contention conflicts.
-  - Growing aggregate (300 single-event commands from empty state):
-    - `event_only`: `300` events, `0` snapshots, `44850` replayed (`max 299`), `0` payload / `0` encoded bytes, physical `events` `114688` B / `aggregate_snapshots` `16384` B, `562.9` ms (`p50 1898` µs, `p95 2774` µs).
-    - `interval_1`: `300` events, `300` snapshots, `0` replayed (`max 0`), `1539000` payload / `1555800` encoded bytes written, physical `events` `114688` B / `aggregate_snapshots` `106496` B, `973.8` ms (`p50 3258` µs, `p95 4152` µs).
-    - `interval_100`: `300` events, `3` snapshots, `14850` replayed (`max 99`), `20439` payload / `20607` encoded bytes written, physical `events` `114688` B / `aggregate_snapshots` `32768` B, `884.4` ms (`p50 2974` µs, `p95 3683` µs).
+See the [snapshot measurements](../../BENCHMARKS.md#snapshots-and-projections).

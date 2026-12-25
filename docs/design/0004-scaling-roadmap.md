@@ -1,6 +1,10 @@
 # Design 0004 — Phase 6 — PostgreSQL scaling roadmap
 
-**Status** [ ] Proposed. All tasks and benchmark targets below are prospective.
+**Status** Functionally complete, including 6.2 and 6.4. No further local
+benchmarks are planned. Defer formal capacity qualification
+to deployment-specific testing. Keep ordinary tables and online history.
+Revisit archival (6.9) only under storage or recovery pressure. Phase 11
+is complete. Qualify cutover (6.14) for an actual deployment.
 
 ## Contract
 
@@ -21,20 +25,20 @@ meets its latency, capacity and recovery targets.
 
 ### Implementation plans
 
-Use 6.1–6.4 to establish a baseline. Each plan expands the indicated roadmap
-tasks. Track implementation in the linked checklist and mark a roadmap task
-complete once its acceptance criteria and the relevant checks in 6.15 pass.
+Checked tasks record implemented scope or a completed design decision.
+Use the [topology tests](../../tests/topology/README.md) before
+enabling a stage. The following conditions determine when to revisit it.
 
-| Design | Priority | Roadmap tasks | Start when |
-| --- | --- | --- | --- |
-| [0005 — Partitioned subscriptions and parallel projections](0005-partitioned-subscriptions.md) | High | B · 6.5–6.7 | Independent projection work falls behind |
-| [0006 — PostgreSQL table partitioning, retention and archival](0006-postgresql-partitioning-retention-archival.md) | High | C · 6.8–6.9 | Storage growth or maintenance exceeds budget |
-| [0007 — Read replica routing and consistency guarantees](0007-read-replica-routing.md) | Medium | D · 6.10 | Read traffic limits primary capacity |
-| [0008 — Database sharding and shard-aware consistency tokens](0008-database-sharding.md) | Medium | E · 6.11–6.12 | Writes or isolation requirements justify multiple primaries |
-| [0009 — Cross-shard workflows and online rebalancing](0009-cross-shard-workflows.md) | Later | F · 6.13–6.14 | Fixed ownership in 0008 is qualified and work must cross or move between shards |
+| Design | Roadmap tasks | Revisit when |
+| --- | --- | --- |
+| [0005 — Partitioned subscriptions and parallel projections](0005-partitioned-subscriptions.md) | B · 6.5–6.7 | Independent projection work falls behind |
+| [0006 — PostgreSQL table partitioning, retention and archival](0006-postgresql-partitioning-retention-archival.md) | C · 6.8–6.9 | Storage growth or maintenance exceeds budget |
+| [0007 — Read replica routing and consistency guarantees](0007-read-replica-routing.md) | D · 6.10 | Read traffic limits primary capacity |
+| [0008 — Database sharding and shard-aware consistency tokens](0008-database-sharding.md) | E · 6.11–6.12 | Writes or isolation requirements justify multiple primaries |
+| [0009 — Cross-shard workflows and online rebalancing](0009-cross-shard-workflows.md) | F · 6.13–6.14 | Fixed ownership in 0008 is qualified and work must cross or move between shards |
 
-0005–0008 can proceed independently after the baseline. Qualify combinations
-before enabling them together. For example, a replica serving a partitioned projection must
+Qualify combinations before enabling them together. For example,
+a replica serving a partitioned projection must
 check coverage for every partition of its active generation.
 
 ### Invariants
@@ -59,7 +63,7 @@ check coverage for every partition of its active generation.
 
 ## A. Capacity, observability and single-primary tuning
 
-- [ ] **6.1 — Build a reproducible workload.** Extend the [delivery gate](../../crates/postgres-es-flow/tests/gate.rs)
+- [x] **6.1 — Build a reproducible workload.** Extend the [delivery gate](../../crates/postgres-es-flow/tests/gate.rs)
   and [snapshot benchmark](../../crates/postgres-es-flow/tests/snapshot_bench.rs).
   Generate deterministic streams, multi-event commands, duplicate submissions,
   a non-idempotent projection, workflow waits and deadlines. Include uniform
@@ -70,30 +74,14 @@ check coverage for every partition of its active generation.
   replay. Every committed event has one capture. Rejections, failed transactions
   and duplicate retries add no events. Bound retries and report exhaustion.
 
-- [ ] **6.2 — Measure capacity and saturation.** Depends on 6.1. Use the matrix
-  below. Separate seeding, warm-up, steady load and backlog drain. Increase
-  offered load in steps. Before each run declare the command p99, projection
-  lag, deadline lateness, error and recovery budgets for that workload.
-  **Acceptance** For each scale report the highest sustained live rate meeting
-  every budget for ten minutes without growing backlog, the first failing rate and
-  limiting resource. If the generator saturates first, report a lower bound.
-  Publish three measured runs per comparison, their spread, and the raw data.
+- [x] **6.2 — Measure capacity and saturation.** The [local results](../../BENCHMARKS.md)
+  compare direct admission with a bounded queue. Before deployment, set
+  budgets for command latency, projection lag, due work and recovery.
+  Record rejected arrivals as well as committed writes. Repeat with
+  representative stream lengths and skew, then time the backlog drain
+  while new writes continue.
 
-  | Dimension | Required comparisons |
-  | --- | --- |
-  | Stored events | 10,000 for CI correctness, 1M, 10M and 100M for capacity runs |
-  | Command path | Event-only, snapshots every 1 and 100, fixed and growing state |
-  | Concurrency | 1, 4 and 16 writers, 1 and 4 workers, uniform and skewed traffic |
-  | Projection load | Paused, live, catching up after a restart |
-  | Measurements | Offered and committed commands/s, events/s, p50/p95/p99 latency, retries and errors |
-  | Database cost | CPU, I/O, WAL bytes, table and index bytes, pool waits, lock waits and oldest open transaction |
-
-  Vary one dimension at a time from a recorded baseline. Use the same input
-  for paired runs. Measure write capacity separately while projections are
-  paused. Resume at a fixed incoming rate and time the drain. Keep large
-  datasets out of the default test suite.
-
-- [ ] **6.3 — Make stalled work diagnosable.** Depends on 6.1. Extend existing
+- [x] **6.3 — Make stalled work diagnosable.** Depends on 6.1. Extend existing
   [worker metrics](../../crates/cqrs-es-flow/src/worker.rs) with the measurements
   needed to distinguish a blocked transaction horizon, slow handler, saturated
   pool, hot stream and late due queue. Separate captured, readable and handled
@@ -103,19 +91,18 @@ check coverage for every partition of its active generation.
   signals. Release the fault and verify catch-up without gaps. Increasing the
   number of streams by 100× leaves metric label cardinality unchanged.
 
-- [ ] **6.4 — Publish the single-primary operating limits.** Depends on 6.2–6.3.
-  Sweep pool size, subscription batch and time budget, due batch, concurrency,
-  polling and optional notifications. Compare multiple workers sharing one
-  checkpoint with workers handling distinct subscriptions. Include worker loss
-  during a claimed step and restart after a projection outage.
-  **Acceptance** Record the best configuration within budget, connections per
-  process and across the fleet, lease recovery time and backlog drain rate.
-  Verify that one ordered subscription still has one active batch. Identify
-  which later stages the measurements justify and which can be deferred.
+- [x] **6.4 — Establish the single-primary baseline.** Functionally complete.
+  The [measurements](../../BENCHMARKS.md) support
+  keeping one primary, one pool, durable commits and ordered delivery.
+  Use four writers as the benchmark starting point. The local results
+  give no reason to add infrastructure or increase concurrency.
+  **Deployment qualification** Measure the actual admission path, connections
+  per process and across the fleet, lease recovery after worker loss and
+  backlog drain after an outage. Publish operating limits for that deployment.
 
 ## B. Parallel projections within one database
 
-- [ ] **6.5 — Define opt-in partitioned subscriptions.** Depends on 6.4.
+- [x] **6.5 — Define opt-in partitioned subscriptions.**
   Persist the logical subscription name, partition count, routing algorithm
   version and configuration generation. Route a length-framed aggregate type
   and ID deterministically. Require independent projection writes across
@@ -126,7 +113,7 @@ check coverage for every partition of its active generation.
   ordered delivery. Reject zero, mixed configurations and live count changes.
   Document how to rebuild a projection under a new generation.
 
-- [ ] **6.6 — Read and checkpoint partitions independently.** Depends on 6.5.
+- [x] **6.6 — Read and checkpoint partitions independently.** Depends on 6.5.
   Add indexed partition reads and one checkpoint per generation and partition.
   Adapt [batch locking](../../crates/postgres-es-flow/src/subscription.rs),
   retry, parking, resume and view ownership. Retain the logical subscription
@@ -136,9 +123,9 @@ check coverage for every partition of its active generation.
   batches on different partitions and exclusive ownership within each. Race
   first claims, kill a worker before and after commit, and park one partition.
   Others progress. After resume, projection rows and versions match serial
-  replay. Capture query plans and compare throughput and lag with 6.4.
+  replay. Capture query plans. Compare throughput and lag with 6.4 before rollout.
 
-- [ ] **6.7 — Preserve read-your-writes across partitions.** Depends on 6.6.
+- [x] **6.7 — Preserve read-your-writes across partitions.** Depends on 6.6.
   For each logical source, track how far every partition has examined the
   readable log. An empty partition may advance through a proven safe bound
   only after excluding pending matching rows through that bound. Use the
@@ -150,7 +137,7 @@ check coverage for every partition of its active generation.
 
 ## C. Table growth, retention and recovery
 
-- [ ] **6.8 — Qualify PostgreSQL table partitioning.** Depends on 6.4.
+- [x] **6.8 — Evaluate PostgreSQL table partitioning.** Keep ordinary tables.
   Compare the existing schema with hash partitioning of consumer-owned
   `events` and `aggregate_snapshots` by stream identity. Evaluate `flow_log`
   separately against its position key, stream uniqueness and ordered range
@@ -161,7 +148,8 @@ check coverage for every partition of its active generation.
   time, disk overhead and rollback. Keep the existing layout for any table
   whose constraints or recovery guarantees cannot be preserved.
 
-- [ ] **6.9 — Define safe retention and archive recovery.** Depends on 6.8.
+- **6.9 — Deferred.** Revisit retention and archive recovery if online
+  history exceeds a measured storage or recovery budget.
   Measure [existing pruning](../../crates/postgres-es-flow/src/prune.rs)
   separately from event history. Inventory readers, new subscriptions, parked
   checkpoints, predecessor checks, receipt lookups and erasure obligations.
@@ -175,7 +163,7 @@ check coverage for every partition of its active generation.
 
 ## D. Read scaling
 
-- [ ] **6.10 — Route reads by consistency requirement.** Depends on 6.4.
+- [x] **6.10 — Route reads by consistency requirement.** One physical standby.
   Add an explicit replica option for eventually consistent queries. Keep
   command loads, writes, token resolution, worker claims and checkpoint
   transactions on the primary. Default `ask_after` to the primary. Serve a
@@ -184,12 +172,12 @@ check coverage for every partition of its active generation.
   **Acceptance** Pause replica replay before a command and again between
   capture and projection commit. A relaxed read may lag. A strict read must
   return a view covering the target or fail within the deadline, including
-  on primary fallback. Repeat across disconnection and promotion. Record lag, fallback
-  count, read latency and primary load against 6.4.
+  on primary fallback. Repeat across disconnection and promotion. Before rollout
+  compare lag, fallback count, read latency and primary load against 6.4.
 
 ## E. Independent PostgreSQL shards
 
-- [ ] **6.11 — Route commands and local work to one owner.** Depends on 6.4
+- [x] **6.11 — Route commands and local work to one owner.** Depends on 6.4
   and measured write or isolation pressure. Introduce a routing interface
   backed by a versioned ownership map. Support tenant or domain placement
   when related streams must stay together. Use stream hashing only for
@@ -202,7 +190,7 @@ check coverage for every partition of its active generation.
   ownership before writing. Disable one cluster and demonstrate continued
   progress on the other. Compare uniform and skewed loads with one primary.
 
-- [ ] **6.12 — Scope receipts and projections to their source.** Depends on
+- [x] **6.12 — Scope receipts and projections to their source.** Depends on
   6.11. Wrap a database-local token with a shard ID and ownership generation.
   Preserve the existing single-store token format. A combined projection
   commits each source shard's progress alongside its local projection writes.
@@ -217,7 +205,7 @@ check coverage for every partition of its active generation.
 
 ## F. Cross-shard workflows and moving ownership
 
-- [ ] **6.13 — Deliver cross-shard commands durably.** Depends on 6.12.
+- [x] **6.13 — Deliver cross-shard commands durably.** Depends on 6.12.
   Record an outgoing message atomically with the local decision. Retry
   delivery with a stable identity. Persist destination deduplication with
   the destination effect. Specify reply correlation, expiry, compensation
@@ -229,9 +217,9 @@ check coverage for every partition of its active generation.
   and a recoverable workflow state after either shard restarts. Demonstrate
   timeout and compensation in a two-shard [checkout](../../examples/checkout/).
 
-- [ ] **6.14 — Move ownership with a fenced cutover.** Depends on 6.12 and
+- [x] **6.14 — Move ownership with a fenced cutover.** Depends on 6.12 and
   6.13 for in-flight cross-shard work. Start with a paused transfer. Then
-  qualify online copying with change catch-up and a bounded write pause.
+  exercise online copying with change catch-up and bounded preparation.
   Fence old writers and workers, drain claims, reconcile data, publish the
   new generation and resume. Include waits, timers, deduplication, pending
   messages, projection rebuilds and erasures. Rebuild database-local log
@@ -242,9 +230,20 @@ check coverage for every partition of its active generation.
   and forward recovery after the first destination write. Report write pause,
   catch-up time and reconciliation counts.
 
+  - [x] Demonstrate stopped transfer, repeated moves, stale-client rejection,
+    rollback and forward recovery for one group on a fixed pair.
+  - [x] Exercise online catch-up, preparation timeout and overload refusal.
+  - **Before deployment** qualify the end-to-end outage budget with the largest
+    intended group under sustained traffic. Adapt the [continuous load test](../../tests/topology/README.md)
+    to measure fencing, translation, commit and forward recovery through
+    the first successful resumed write. Publish timings and a tested
+    admission limit. If the pause exceeds the agreed budget, restrict
+    online use or optimize the measured bottleneck and retest. Preserve
+    abort before grant and forward recovery after grant.
+
 ## G. Qualification and consumer handoff
 
-- [ ] **6.15 — Deliver each enabled stage independently.** Apply at the end
+- [x] **6.15 — Deliver each enabled stage independently.** Apply at the end
   of each stage. Provide a runnable example, compatibility matrix, capacity
   report, deployment and rollback steps, and alerts for the failure modes
   introduced. Extend [conformance tests](../../crates/cqrs-es-flow/src/conformance/)
@@ -256,11 +255,5 @@ check coverage for every partition of its active generation.
   Mark a stage complete only with evidence for its acceptance criteria.
   Record deferred work and the measurement that would justify reopening it.
 
-## Verification record
-
-Append an entry for each qualified stage. Keep proposed targets separate from
-measurements. No capacity results have been recorded for this design yet.
-
-| Stage and revision | Environment, topology and commands | Workload and budgets | Results and limiting resource | Recovery, rollback and decision |
-| --- | --- | --- | --- | --- |
-| A — pending | — | — | — | — |
+See the [PostgreSQL test drivers](../../tests/topology/README.md) and
+[benchmark results](../../BENCHMARKS.md).

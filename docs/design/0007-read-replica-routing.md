@@ -1,9 +1,13 @@
 # Design 0007 — Phase 9 — Read replica routing and consistency guarantees
 
-**Status** [ ] Proposed · **Priority** Medium
+**Status** Core routing complete for one physical standby. Keep primary
+reads by default. Relaxed reads allow unbounded staleness. Revisit the
+broader criteria below only when read contention affects write budgets
+or an application requires a stronger read policy.
 
-Expands [0004, task 6.10](0004-scaling-roadmap.md). Start when the 6.4
-baseline shows measurable contention between queries and command traffic.
+Expands [0004, task 6.10](0004-scaling-roadmap.md). Evaluate read offloading
+when the deployment's 6.4 baseline shows measurable contention between
+queries and command traffic.
 
 ## Contract
 
@@ -21,7 +25,7 @@ Replication delay estimates cannot prove that a projection has handled an event.
 
 ## A. Routing and query API
 
-- [ ] **9.1 — Define explicit read policies.** Add separate writer and reader
+- **9.1 — Define explicit read policies.** Add separate writer and reader
   configuration with stable endpoint identities, bounded pool budgets, roles,
   timeouts and fallback policy. Keep existing constructors and defaults.
   Inventory eligible projection reads and [diagnostic queries](../../crates/postgres-es-flow/src/query.rs).
@@ -31,7 +35,7 @@ Replication delay estimates cannot prove that a projection has handled an event.
   operations use the primary. Replica credentials cannot write. Reject a
   wrong database, incompatible schema or unverified upstream before routing.
 
-- [ ] **9.2 — Route explicitly relaxed reads.** Depends on 9.1. Select healthy
+- **9.2 — Route explicitly relaxed reads.** Depends on 9.1. Select healthy
   replicas within configured freshness and pool limits. Specify treatment of
   unknown lag, idle systems, recovery conflicts and endpoint cooldown. Bound
   fallback concurrency to preserve primary write capacity.
@@ -40,7 +44,7 @@ Replication delay estimates cannot prove that a projection has handled an event.
   policy, including all replicas down and fallback capacity exhausted. Restore
   replay and verify routing recovers without a process restart or retry storm.
 
-- [ ] **9.3 — Bind strict queries to a serving transaction.** Depends on 9.1.
+- **9.3 — Bind strict queries to a serving transaction.** Depends on 9.1.
   The current [query handle](../../crates/cqrs-es-flow/src/query.rs) waits
   and then calls a generic handler. Introduce a separate read-only handler
   contract receiving the connection used for verification. Run all projection
@@ -54,7 +58,7 @@ Replication delay estimates cannot prove that a projection has handled an event.
 
 ## B. Consistency and recovery
 
-- [ ] **9.4 — Check every source in the serving snapshot.** Depends on 9.3 and 9.8.
+- **9.4 — Check every source in the serving snapshot.** Depends on 9.3 and 9.8.
   Resolve `Sent` and composite targets on the primary using the existing
   [consistency rules](../../crates/cqrs-es-flow/src/consistency.rs). Validate
   database lineage and projection generation. Require each declared source
@@ -66,7 +70,7 @@ Replication delay estimates cannot prove that a projection has handled an event.
   empty sources with a target, a parked source and a retired generation.
   A high replay position alone never satisfies the wait.
 
-- [ ] **9.5 — Share a single timeout and cancellation budget.** Depends on
+- **9.5 — Share a single timeout and cancellation budget.** Depends on
   9.2 and 9.4. Cover target resolution, pool acquisition, polling, backoff,
   fallback and query execution with one monotonic deadline. Revalidate on
   every new endpoint. Distinguish stale progress, unavailable source,
@@ -76,7 +80,7 @@ Replication delay estimates cannot prove that a projection has handled an event.
   each phase and check for leaked pool slots or open transactions. A failed
   verification invokes no handler. A handler failure is returned once.
 
-- [ ] **9.6 — Fence topology changes.** Depends on 9.5. Define a trusted
+- [x] **9.6 — Fence topology changes.** Depends on 9.5. Define a trusted
   cluster identity and topology generation. Quarantine old pools on promotion,
   divergence or logical restore. Use an authoritative routing decision to
   reject stale generations even when a disconnected replica reports itself
@@ -90,7 +94,7 @@ Replication delay estimates cannot prove that a projection has handled an event.
 
 ## C. Qualification and handoff
 
-- [ ] **9.7 — Measure offload and document deployment.** Depends on 9.6.
+- **9.7 — Measure offload and document deployment.** Depends on 9.6.
   Automate a primary and two physical replicas with independent replay control.
   Run 0004 tasks 6.2 and 6.15 for primary-only, relaxed, strict and degraded
   reads. Vary read/write mix and projection delay independently of replay lag.
@@ -100,7 +104,7 @@ Replication delay estimates cannot prove that a projection has handled an event.
   a failover exercise and rollback to primary-only routing. Document the
   workloads where replica overhead outweighs the measured benefit.
 
-- [ ] **9.8 — Introduce lineage-aware consistency receipts.** Depends on 9.1.
+- [x] **9.8 — Introduce lineage-aware consistency receipts.** Depends on 9.1.
   Capture the issuing database history and generation at send time, before
   resolving [Sent](../../crates/cqrs-es-flow/src/command.rs). Bind resolved
   positions to that history in a versioned envelope shared with
@@ -114,7 +118,5 @@ Replication delay estimates cannot prove that a projection has handled an event.
   Verify a proven surviving receipt still works, while an ambiguous receipt
   fails before the handler runs, including after primary fallback.
 
-## Verification record
-
-Pending. Record the revision, PostgreSQL versions, topology, lag and promotion
-controls, routing traces, stale-read assertions and paired capacity results.
+See the [PostgreSQL test drivers](../../tests/topology/README.md) and
+[benchmark results](../../BENCHMARKS.md).
