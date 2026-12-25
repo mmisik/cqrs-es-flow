@@ -1,7 +1,24 @@
 //! Explicit projection reads on one primary and an optional physical standby.
-//! Pools must be pinned to a single trusted history. Fence the router before
-//! failover, restore or projection replacement. Never carry old tokens across
-//! that boundary. Physical identity alone cannot detect divergent timelines.
+//! Use [PgReadRouter::fenced] for receipts that can survive promotion.
+//! The local-token API requires one externally fenced, pinned history.
+
+mod lineage;
+pub use lineage::{Issued, LineageToken, advance_generation, current_generation};
+
+/// Proof required by a fenced read. Both forms share the request deadline.
+#[derive(Clone, Copy)]
+pub enum Receipt<'a> {
+    /// Resolve the send on the selected primary.
+    Issued(&'a Issued),
+    /// Recheck a transported position and its write identity.
+    Token(LineageToken),
+}
+
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Local(ConsistencyToken),
+    Proven(Receipt<'a>),
+}
 
 use std::time::Duration;
 
@@ -51,6 +68,9 @@ pub enum ReadError {
     /// Endpoint role or physical database identity changed.
     #[error("unexpected PostgreSQL endpoint")]
     Endpoint,
+    /// Unknown history, legacy input, or no matching surviving write.
+    #[error("unproven consistency receipt")]
+    Unproven,
     /// The caller retired this topology.
     #[error("read router retired")]
     Retired,
@@ -65,9 +85,51 @@ pub enum ReadError {
     Handler(#[source] sqlx::Error),
 }
 
+tokio::task_local! {
+    static READ_DEADLINE: tokio::time::Instant;
+}
+
+/// Refresh the transaction-local timeout before each additional SQL statement
+/// in a multi-statement [PgRead]. Call from the handler on its supplied connection.
+pub async fn refresh_read_timeout(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let deadline = READ_DEADLINE
+        .try_with(|deadline| *deadline)
+        .map_err(|_| sqlx::Error::Protocol("outside a routed read".into()))?;
+    limit_statement(conn, deadline).await
+}
+
+// A cancelled Rust future alone leaves PostgreSQL busy until the query ends.
+pub(crate) async fn limit_statement(
+    tx: &mut PgConnection,
+    deadline: tokio::time::Instant,
+) -> Result<(), sqlx::Error> {
+    let ms = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_millis();
+    if ms == 0 {
+        return Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
+    }
+    sqlx::query(
+        "SELECT set_config('statement_timeout',
+        least(nullif(extract(epoch from current_setting('statement_timeout')::interval)*1000,0),
+              $1::integer)::bigint::text, true)",
+    )
+    .bind(i32::try_from(ms).unwrap_or(i32::MAX))
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn read_timed_out(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+        || error.as_database_error().and_then(|e| e.code()).as_deref() == Some("57014")
+}
+
 type Identity = (i64, String, i64);
 
-async fn identity(conn: &mut PgConnection) -> Result<(bool, i64, String, i64), sqlx::Error> {
+pub(crate) async fn identity(
+    conn: &mut PgConnection,
+) -> Result<(bool, i64, String, i64), sqlx::Error> {
     sqlx::query_as(
         "SELECT pg_is_in_recovery(), system_identifier, current_database()::text, d.oid::bigint
          FROM pg_control_system(), pg_database d WHERE d.datname=current_database()",
@@ -84,6 +146,7 @@ pub struct PgReadRouter {
     primary: PgPool,
     replica: Option<(PgPool, Identity)>,
     retired: CancellationToken,
+    fence: Option<lineage::Fence>,
 }
 
 type Snapshot = Transaction<'static, Postgres>;
@@ -95,6 +158,7 @@ impl PgReadRouter {
             primary,
             replica: None,
             retired: CancellationToken::new(),
+            fence: None,
         }
     }
 
@@ -128,7 +192,8 @@ impl PgReadRouter {
         target: ConsistencyToken,
         budget: Duration,
     ) -> Result<Q::Output, ReadError> {
-        self.run(query, Some(target), None, budget).await
+        self.run(query, Some(Target::Local(target)), None, budget)
+            .await
     }
 
     /// Explicitly tolerate unbounded staleness on a physical replica.
@@ -150,13 +215,27 @@ impl PgReadRouter {
         fallback: Fallback,
         budget: Duration,
     ) -> Result<Q::Output, ReadError> {
-        self.run(query, Some(target), Some(fallback), budget).await
+        self.run(query, Some(Target::Local(target)), Some(fallback), budget)
+            .await
+    }
+
+    /// Verify a receipt on the primary and in the serving snapshot.
+    /// None selects the primary. Some selects the configured replica policy.
+    pub async fn ask_receipt<Q: PgRead>(
+        &self,
+        query: Q,
+        receipt: Receipt<'_>,
+        route: Option<Fallback>,
+        budget: Duration,
+    ) -> Result<Q::Output, ReadError> {
+        self.run(query, Some(Target::Proven(receipt)), route, budget)
+            .await
     }
 
     async fn run<Q: PgRead>(
         &self,
         query: Q,
-        target: Option<ConsistencyToken>,
+        target: Option<Target<'_>>,
         route: Option<Fallback>,
         budget: Duration,
     ) -> Result<Q::Output, ReadError> {
@@ -164,19 +243,49 @@ impl PgReadRouter {
             return Err(ReadError::Timeout);
         }
         let start = tokio::time::Instant::now();
+        let deadline = start.checked_add(budget).ok_or(ReadError::Timeout)?;
         let request = async {
             let sources = query.sources();
             if target.is_some() && sources.is_empty() {
                 return Err(ReadError::NoSources);
             }
-            let primary = || self.snapshot(false, &sources, target);
+            self.authorize().await?;
+            let (target, proof) = match target {
+                None => (None, None),
+                Some(Target::Local(token)) if self.fence.is_none() => (Some(token), None),
+                Some(Target::Local(_)) => return Err(ReadError::Unproven),
+                Some(Target::Proven(receipt)) => {
+                    let generation = self.fence.as_ref().ok_or(ReadError::Unproven)?.generation;
+                    let proof = match receipt {
+                        Receipt::Issued(sent) => sent.resolve(&self.primary, generation).await?,
+                        Receipt::Token(token) => {
+                            let mut tx =
+                                lineage::primary_snapshot(&self.primary, generation).await?;
+                            token.verify(&mut tx).await?;
+                            tx.commit().await?;
+                            Some(token)
+                        }
+                    };
+                    (proof.map(LineageToken::local), proof)
+                }
+            };
+            let primary = || self.snapshot(false, &sources, target, proof, deadline);
             let mut tx = match route {
                 None => primary().await?,
-                Some(Fallback::Never) => self.snapshot(true, &sources, target).await?,
+                Some(Fallback::Never) => {
+                    self.snapshot(true, &sources, target, proof, deadline)
+                        .await?
+                }
                 Some(Fallback::PrimaryAfter(wait)) => {
-                    match timeout(wait, self.snapshot(true, &sources, target)).await {
+                    // A successful replica snapshot also serves the handler.
+                    // Keep the SQL cap tied to the request, not the fallback delay.
+                    match timeout(wait, self.snapshot(true, &sources, target, proof, deadline))
+                        .await
+                    {
                         Ok(Ok(tx)) => tx,
-                        Ok(Err(ReadError::Endpoint)) => return Err(ReadError::Endpoint),
+                        Ok(Err(error @ (ReadError::Endpoint | ReadError::Retired))) => {
+                            return Err(error);
+                        }
                         _ => {
                             metrics::counter!("flow_read_fallback_total").increment(1);
                             primary().await?
@@ -184,11 +293,14 @@ impl PgReadRouter {
                     }
                 }
             };
-            if start.elapsed() >= budget {
-                return Err(ReadError::Timeout);
-            }
-            let output = query.read(&mut tx).await.map_err(ReadError::Handler)?;
+            self.authorize().await?;
+            limit_statement(&mut tx, deadline).await?;
+            let output = READ_DEADLINE
+                .scope(deadline, query.read(&mut tx))
+                .await
+                .map_err(ReadError::Handler)?;
             tx.commit().await?;
+            self.authorize().await?;
             if start.elapsed() >= budget {
                 return Err(ReadError::Timeout);
             }
@@ -198,7 +310,14 @@ impl PgReadRouter {
             biased;
             () = self.retired.cancelled() => Err(ReadError::Retired),
             () = sleep(budget) => Err(ReadError::Timeout),
-            result = request => result,
+            result = request => match result {
+                Err(ReadError::Database(e) | ReadError::Handler(e)) if read_timed_out(&e) => Err(ReadError::Timeout),
+                Err(ReadError::Endpoint) if self.fence.is_some() => {
+                    self.retire();
+                    Err(ReadError::Endpoint)
+                }
+                other => other,
+            },
         }
     }
 
@@ -207,6 +326,8 @@ impl PgReadRouter {
         standby: bool,
         sources: &Sources,
         target: Option<ConsistencyToken>,
+        proof: Option<LineageToken>,
+        deadline: tokio::time::Instant,
     ) -> Result<Snapshot, ReadError> {
         let pool = if standby {
             &self.replica.as_ref().ok_or(ReadError::NoReplica)?.0
@@ -214,10 +335,8 @@ impl PgReadRouter {
             &self.primary
         };
         loop {
-            let mut tx = pool.begin().await?;
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                .execute(&mut *tx)
-                .await?;
+            let mut tx = begin_snapshot(pool, true).await?;
+            limit_statement(&mut tx, deadline).await?;
             if let Some((_, expected)) = &self.replica {
                 let (recovery, system, name, oid) = identity(&mut tx).await?;
                 if recovery != standby || (system, name, oid) != *expected {
@@ -228,6 +347,20 @@ impl PgReadRouter {
                 .await?
             {
                 return Err(ReadError::Endpoint);
+            }
+            if let Some(fence) = &self.fence {
+                self.authorize().await?;
+                lineage::check_endpoint(&mut tx, fence.generation, standby).await?;
+            }
+            if let Some(proof) = proof {
+                match proof.verify(&mut tx).await {
+                    Err(ReadError::Unproven) if standby => {
+                        tx.rollback().await?;
+                        sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    result => result?,
+                }
             }
             let Some(token) = target else {
                 return Ok(tx);
@@ -240,6 +373,7 @@ impl PgReadRouter {
             );
             let mut ready = true;
             for name in sources.iter() {
+                limit_statement(&mut tx, deadline).await?;
                 ready = sqlx::query_scalar(&sql)
                     .bind(name)
                     .bind(position.tx.to_string())
@@ -257,4 +391,24 @@ impl PgReadRouter {
             sleep(Duration::from_millis(10)).await;
         }
     }
+}
+
+// A caller may cancel between sending BEGIN and SQLx recording the
+// transaction depth. Finish that handshake even if the receiver disappears.
+// Dropping the resulting Transaction then queues the matching rollback.
+// Pool acquisition remains cancellable and only checked-out connections
+// can have a handshake in flight.
+pub(crate) async fn begin_snapshot(
+    pool: &PgPool,
+    read_only: bool,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let connection = pool.acquire().await?;
+    let statement = if read_only {
+        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    } else {
+        "BEGIN ISOLATION LEVEL REPEATABLE READ"
+    };
+    tokio::spawn(Transaction::begin(connection, Some(statement.into())))
+        .await
+        .map_err(|err| sqlx::Error::Protocol(err.to_string()))?
 }

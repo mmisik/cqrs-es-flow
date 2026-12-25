@@ -2,6 +2,8 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::print_stdout)]
 
 mod common;
+#[path = "reads/failover.rs"]
+mod failover;
 
 use common::{Gate, SinkEventHandler, Solo, append, setup};
 use cqrs_es_flow::{ConsistencyToken, Sources, Worker};
@@ -35,6 +37,22 @@ impl PgRead for Counts {
 }
 
 async fn project(pool: &PgPool, solo: bool) {
+    // A concurrent SQLx database setup can hold the cluster-wide xid
+    // horizon behind our committed append. Start the single worker pass
+    // only once the fixture's entire log is readable.
+    tokio::time::timeout(LIMIT, async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM flow_log WHERE tx >= pg_snapshot_xmin(pg_current_snapshot()))",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     let builder = Worker::builder(PgFlowStore::new(pool.clone()));
     let worker = if solo {
         builder.event_handler(SinkEventHandler::<Solo>::new("s"))
@@ -118,6 +136,22 @@ impl PgRead for Fail {
     }
 }
 
+struct SlowSql;
+impl PgRead for SlowSql {
+    type Output = ();
+    fn sources(&self) -> Sources {
+        Sources::new()
+    }
+    async fn read(self, conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+        sqlx::query("SELECT pg_sleep(0.05)")
+            .execute(&mut *conn)
+            .await?;
+        postgres_es_flow::reads::refresh_read_timeout(conn).await?;
+        sqlx::query("SELECT pg_sleep(3)").execute(conn).await?;
+        Ok(())
+    }
+}
+
 struct Slow;
 impl PgRead for Slow {
     type Output = ();
@@ -154,6 +188,17 @@ async fn deadline_includes_handler_and_releases_checkout(pool: PgPool) {
         Err(ReadError::Timeout)
     ));
     assert_eq!(router.ask(Counts, LIMIT).await.unwrap(), (false, 0, 0));
+    assert!(matches!(
+        router.ask(SlowSql, Duration::from_millis(200)).await,
+        Err(ReadError::Timeout)
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        sqlx::query("SELECT 1").execute(&one),
+    )
+    .await
+    .expect("timed-out SQL still occupies the only connection")
+    .unwrap();
     let other = router.clone();
     let pending = tokio::spawn(async move { other.ask(Slow, LIMIT).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -326,7 +371,7 @@ async fn physical() {
         Err(ReadError::Handler(sqlx::Error::RowNotFound))
     ));
     router.retire();
-    execute(&admin, "SELECT pg_promote(true,10)").await;
+    failover::promote(&primary, &admin, &replica).await;
     assert!(matches!(
         router
             .ask_replica_after(Counts, token, FALLBACK, LIMIT)
@@ -353,6 +398,6 @@ async fn physical() {
     project(&admin, true).await;
     assert_eq!(
         promoted.ask_after(Counts, next, LIMIT).await.unwrap(),
-        (false, 4, 4)
+        (false, 6, 6)
     );
 }

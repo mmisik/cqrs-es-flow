@@ -4,6 +4,8 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "views/generations.rs"]
+mod generations;
 #[path = "views/partitions.rs"]
 mod partitions;
 
