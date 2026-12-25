@@ -30,6 +30,21 @@ pub use queue::*;
 pub use subscription::*;
 pub use workflow::*;
 
+/// Identity checked when opening a registered stream-owned projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionRouting {
+    /// Fixed partition count.
+    pub count: i32,
+    /// Routing algorithm version.
+    pub version: i32,
+    /// Positive rebuild generation.
+    pub generation: i64,
+    /// Single source aggregate type.
+    pub source: String,
+    /// Projection destination.
+    pub destination: String,
+}
+
 /// A flow store.
 pub trait FlowStore: Send + Sync + 'static {
     /// Opens a transaction for subscription `name`, creating its checkpoint at
@@ -40,6 +55,17 @@ pub trait FlowStore: Send + Sync + 'static {
         name: &'a str,
         now: DateTime<Utc>,
     ) -> BoxFuture<'a, Result<Option<Box<dyn SubscriptionTx>>, FlowError>>;
+
+    /// Opens a registered projection only when its persisted routing agrees.
+    /// Backends without partition support fail closed.
+    fn begin_projection<'a>(
+        &'a self,
+        _name: &'a str,
+        _now: DateTime<Utc>,
+        _routing: &'a ProjectionRouting,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn SubscriptionTx>>, FlowError>> {
+        Box::pin(async { Err(FlowError::Invalid("projection routing unsupported".into())) })
+    }
 
     /// Resolves when new log events may be available, or after `max` at the latest.
     fn wait_for_log(&self, max: Duration) -> BoxFuture<'_, ()>;

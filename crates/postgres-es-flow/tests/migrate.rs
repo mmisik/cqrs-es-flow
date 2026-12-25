@@ -224,6 +224,7 @@ async fn upgrade_repairs_old_restores_without_rewriting_local_commands(pool: PgP
              version bigint PRIMARY KEY, description text NOT NULL, checksum bytea NOT NULL,
              applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
          );
+         INSERT INTO flow_checkpoints(name,position) VALUES ('ordered',123);
          INSERT INTO flow_commands (aggregate_type, aggregate_id, command_id, tx)
          VALUES ('T', 'a', 'imported', (pg_current_xact_id()::text::bigint + 1000000000)::text::xid8),
                 ('T', 'a', 'local', pg_current_xact_id())",
@@ -246,6 +247,7 @@ async fn upgrade_repairs_old_restores_without_rewriting_local_commands(pool: PgP
     assert_eq!(ledger_versions(&pool).await, all_versions());
     let after: String = sqlx::query_scalar(local).fetch_one(&pool).await.unwrap();
     assert_eq!(original, after);
+    assert_eq!(count(&pool,"SELECT count(*) FROM flow_checkpoints WHERE name='ordered' AND position=123 AND partition_count IS NULL").await,1);
     assert_eq!(
         count(
             &pool,
@@ -399,6 +401,11 @@ const PINNED: &[(i64, &str, &str)] = &[
         2,
         "restore_command_ids",
         "b19d1686144e94acf0a5a3e7a547a39aebcc9d7c1f0b8bb2bca938d2f10d24df",
+    ),
+    (
+        3,
+        "projection_routing",
+        "ff1c12f4433b4c37d77ff78acdb900dc94bed925d828a6a5a47dafa9b37a76a9",
     ),
 ];
 

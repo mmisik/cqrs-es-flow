@@ -1291,3 +1291,45 @@ async fn seeded_checkout_waits_and_deadlines(pool: PgPool) {
         );
     }
 }
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn replacement_recovers_a_lost_step_exactly_at_lease_expiry(pool: PgPool) {
+    let w = World::new(pool).await;
+    let first = probe_worker(
+        &w,
+        ProbeWorkflow::new(script(|_, _| Behavior::Transient("retry".into())))
+            .with_retry(policy(3)),
+    );
+    w.place("o1").await;
+    assert_eq!(w.tick(&first).await.unwrap().steps_run, 1);
+    w.clock.advance(Duration::from_secs(10));
+    let lost = w
+        .store
+        .claim_due(
+            w.clock.now(),
+            1,
+            Duration::from_secs(60),
+            &cqrs_es_flow::store::DueRoutes::any(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lost.len(), 1);
+    drop(first);
+    let workflow = ProbeWorkflow::new(script(|_, _| Behavior::Done)).with_retry(policy(3));
+    let calls = workflow.calls.clone();
+    let replacement = probe_worker(&w, workflow);
+    w.clock.advance(Duration::from_secs(59));
+    assert_eq!(w.tick(&replacement).await.unwrap().steps_run, 0);
+    w.clock.advance(Duration::from_secs(1));
+    assert_eq!(w.tick(&replacement).await.unwrap().steps_run, 1);
+    assert_eq!(w.tick(&replacement).await.unwrap().steps_run, 0);
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.1)
+            .collect::<Vec<_>>(),
+        [3]
+    );
+}

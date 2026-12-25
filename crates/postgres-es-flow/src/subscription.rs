@@ -25,6 +25,7 @@ use tracing::{debug, warn};
 use crate::log;
 use crate::store::PgFlowStore;
 use crate::writes;
+use cqrs_es_flow::store::ProjectionRouting;
 
 /// Counter: `begin_subscription` found the checkpoint row locked by another consumer.
 const CONTENDED: &str = "flow_subscription_contended_total";
@@ -267,7 +268,7 @@ UPDATE flow_checkpoints
  WHERE name = $1";
 
 /// `$2` is the worker's `now`, or NULL to compare against the database clock.
-const STATE_COLUMNS: &str = "flow_checkpoints.tx::text AS tx, position, parked,
+const STATE_COLUMNS: &str = "flow_checkpoints.tx::text AS tx, position, parked, partition_count, routing_version, generation, source_type, view_table,
        coalesce(retry_at > coalesce($2, clock_timestamp()), false) AS retry_pending,
        flow_restore_pending() AS from_future";
 
@@ -282,7 +283,39 @@ struct Checkpoint {
     from_future: bool,
 }
 
-fn decode_checkpoint(row: &sqlx::postgres::PgRow) -> Result<Checkpoint, FlowError> {
+fn decode_checkpoint(
+    row: &sqlx::postgres::PgRow,
+    routing: Option<&ProjectionRouting>,
+) -> Result<Checkpoint, FlowError> {
+    let count: Option<i32> = row.try_get("partition_count").map_err(FlowError::storage)?;
+    if count != routing.map(|r| r.count) {
+        return Err(FlowError::Invalid("subscription routing mismatch".into()));
+    }
+    if let Some(r) = routing
+        && (r.count != 1
+            || r.version != 1
+            || r.generation <= 0
+            || row
+                .try_get::<i32, _>("routing_version")
+                .map_err(FlowError::storage)?
+                != r.version
+            || row
+                .try_get::<i64, _>("generation")
+                .map_err(FlowError::storage)?
+                != r.generation
+            || row
+                .try_get::<&str, _>("source_type")
+                .map_err(FlowError::storage)?
+                != r.source
+            || row
+                .try_get::<&str, _>("view_table")
+                .map_err(FlowError::storage)?
+                != r.destination)
+    {
+        return Err(FlowError::Invalid(
+            "inactive or mismatched projection routing".into(),
+        ));
+    }
     let tx: String = row.try_get("tx").map_err(FlowError::storage)?;
     let position: i64 = row.try_get("position").map_err(FlowError::storage)?;
     let parked: bool = row.try_get("parked").map_err(FlowError::storage)?;
@@ -361,6 +394,7 @@ pub(crate) async fn begin(
     store: &PgFlowStore,
     name: &str,
     now: DateTime<Utc>,
+    routing: Option<&ProjectionRouting>,
 ) -> Result<Option<Box<dyn SubscriptionTx>>, FlowError> {
     store.remember(name);
     let clock = store.options.use_worker_clock.then_some(now);
@@ -374,7 +408,7 @@ pub(crate) async fn begin(
         .fetch_optional(&mut *conn)
         .await
         .map_err(FlowError::storage)?;
-    if row.is_none() {
+    if row.is_none() && routing.is_none() {
         ensure_checkpoint(&mut conn, name).await?;
         row = sqlx::query(&state_sql)
             .bind(name)
@@ -383,9 +417,12 @@ pub(crate) async fn begin(
             .await
             .map_err(FlowError::storage)?;
     }
-    let seen = decode_checkpoint(&row.ok_or_else(|| {
-        FlowError::Invalid(format!("checkpoint row of subscription `{name}` vanished"))
-    })?)?;
+    let seen = decode_checkpoint(
+        &row.ok_or_else(|| {
+            FlowError::Invalid(format!("checkpoint row of subscription `{name}` vanished"))
+        })?,
+        routing,
+    )?;
     // A logically restored database orders new events before the restored checkpoints: reading
     // would silently find nothing. Refuse until the ids are rebased.
     if seen.from_future {
@@ -429,7 +466,7 @@ pub(crate) async fn begin(
         debug!(subscription = name, "checkpoint locked by another consumer");
         return Ok(None);
     };
-    let locked = decode_checkpoint(&locked)?;
+    let locked = decode_checkpoint(&locked, routing)?;
     if locked.blocked {
         return Ok(None);
     }

@@ -848,3 +848,128 @@ async fn ask_after_returns_the_fresh_view_while_the_worker_runs(pool: PgPool) {
         5
     );
 }
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn registered_single_partition_restarts_at_ordered_checkpoint(pool: PgPool) {
+    let _fixture = setup(&pool, "json").await;
+    let commands = cqrs(&pool);
+    for (id, n) in [("a", 1), ("b", 10), ("a", 2)] {
+        add(&commands, id, n).await;
+    }
+    common::append(&pool, "Other", "a", 1, None).await.unwrap();
+    horizon(&pool).await;
+    let registered = handler().register_partitions(&pool, 1, 7).await.unwrap();
+    worker(&pool, registered).run_once().await.unwrap();
+    assert_eq!(repo(&pool).load("a").await.unwrap().unwrap().ns, [1, 2]);
+    assert!(
+        store(&pool)
+            .begin_subscription("tally", Utc::now())
+            .await
+            .is_err()
+    );
+    assert!(handler().register_partitions(&pool, 4, 7).await.is_err());
+    assert!(handler().register_partitions(&pool, 1, 8).await.is_err());
+    assert!(
+        PgViewHandler::<Counter, Tally>::new("other")
+            .unwrap()
+            .register_partitions(&pool, 1, 7)
+            .await
+            .is_err()
+    );
+    add(&commands, "a", 3).await;
+    horizon(&pool).await;
+    let restarted = handler().register_partitions(&pool, 1, 7).await.unwrap();
+    worker(&pool, restarted).run_once().await.unwrap();
+    assert_eq!(repo(&pool).load("a").await.unwrap().unwrap().ns, [1, 2, 3]);
+    assert_eq!(repo(&pool).load("b").await.unwrap().unwrap().ns, [10]);
+    assert_eq!(row(&pool, "a").await.unwrap().0, 3);
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn racing_projection_definitions_cannot_both_register(pool: PgPool) {
+    let _fixture = setup(&pool, "json").await;
+    for (count, generation) in [(0, 1), (1025, 1), (3, 0)] {
+        assert!(
+            handler()
+                .register_partitions(&pool, count, generation)
+                .await
+                .is_err()
+        );
+    }
+    let (a, b) = tokio::join!(
+        handler().register_partitions(&pool, 3, 1),
+        handler().register_partitions(&pool, 4, 1)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let h = a.or(b).unwrap();
+    let routing = h.projection_routing().unwrap();
+    assert!(
+        store(&pool)
+            .begin_projection("tally", Utc::now(), routing)
+            .await
+            .is_err()
+    );
+    assert!(
+        store(&pool)
+            .begin_subscription("tally", Utc::now())
+            .await
+            .is_err()
+    );
+    handler()
+        .register_partitions(&pool, routing.count, 1)
+        .await
+        .unwrap();
+    assert!(
+        Worker::builder(store(&pool))
+            .typed_event_handler::<Counter, _>(h)
+            .build()
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn ordered_checkpoint_cannot_be_reconfigured(pool: PgPool) {
+    let _fixture = setup(&pool, "json").await;
+    worker(&pool, handler()).run_once().await.unwrap();
+    assert!(handler().register_partitions(&pool, 1, 1).await.is_err());
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn registered_projection_refuses_shared_row_updates(pool: PgPool) {
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    struct Shared;
+    impl View<Counter> for Shared {
+        fn update(&mut self, _: &EventEnvelope<Counter>) {
+            panic!("ownership must be checked first");
+        }
+    }
+    impl ProjectedView<Counter> for Shared {
+        const SUBSCRIPTION: &'static str = "shared";
+        fn view_id(_: &EventEnvelope<Counter>) -> Option<String> {
+            Some("all".into())
+        }
+    }
+    let _fixture = setup(&pool, "json").await;
+    let handler = PgViewHandler::<Counter, Shared>::new("tally_view")
+        .unwrap()
+        .register_partitions(&pool, 1, 1)
+        .await
+        .unwrap();
+    let rt = Worker::builder(store(&pool))
+        .typed_event_handler::<Counter, _>(handler)
+        .config(config().with_subscription_retry(RetryPolicy::default().with_max_attempts(1)))
+        .build()
+        .unwrap();
+    add(&cqrs(&pool), "a", 1).await;
+    horizon(&pool).await;
+    rt.run_once().await.unwrap();
+    assert!(row(&pool, "all").await.is_none());
+    let (pos, err): (i64, String) = sqlx::query_as(
+        "SELECT position,last_error FROM flow_checkpoints WHERE name='shared' AND parked",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pos, 0);
+    assert!(err.contains("aggregate ID"), "{err}");
+}

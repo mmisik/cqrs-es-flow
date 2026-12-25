@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use cqrs_es::{Aggregate, EventEnvelope};
 use cqrs_es_flow::log::LogEvent;
 use cqrs_es_flow::query::ProjectedView;
+use cqrs_es_flow::store::ProjectionRouting;
 use cqrs_es_flow::{EventHandlerError, FlowError, FlowTx, TypedEventHandler};
 use sqlx::Row;
 use sqlx::types::Json;
@@ -52,6 +53,7 @@ use crate::subscription::PgTx;
 /// Not batched: per event one `SELECT .. FOR UPDATE`, one ledger write and one row write.
 pub struct PgViewHandler<A, V> {
     /// The table name as stored in `flow_view_rows.view_table`.
+    routing: Option<ProjectionRouting>,
     table: String,
     select: String,
     insert: String,
@@ -85,6 +87,7 @@ impl<A, V> PgViewHandler<A, V> {
             None => name,
         };
         Ok(Self {
+            routing: None,
             table: table.clone(),
             select: format!("SELECT version, payload FROM {table} WHERE view_id = $1 FOR UPDATE"),
             insert: format!("INSERT INTO {table} (payload, version, view_id) VALUES ($1, 1, $2)"),
@@ -101,6 +104,68 @@ where
     A: Aggregate,
     V: ProjectedView<A>,
 {
+    /// Reserve a fresh logical name for a stream-owned projection. Repeat on
+    /// startup with identical settings. Only aggregate IDs may own view rows.
+    /// Count one runs through ordered delivery. Larger counts reserve routing
+    /// only and cannot run until partition checkpoints are supported.
+    pub async fn register_partitions(
+        mut self,
+        pool: &sqlx::PgPool,
+        count: i32,
+        generation: i64,
+    ) -> Result<Self, FlowError> {
+        let name = V::SUBSCRIPTION;
+        if name.trim().is_empty()
+            || name.starts_with("flow.")
+            || A::TYPE.is_empty()
+            || !(1..=1024).contains(&count)
+            || generation <= 0
+        {
+            return Err(FlowError::Invalid("invalid projection registration".into()));
+        }
+        let mut tx = pool.begin().await.map_err(FlowError::storage)?;
+        sqlx::query(
+            "INSERT INTO flow_checkpoints
+            (name,partition_count,routing_version,generation,source_type,view_table,parked)
+            VALUES ($1,$2,1,$3,$4,$5,$2 > 1) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(name)
+        .bind(count)
+        .bind(generation)
+        .bind(A::TYPE)
+        .bind(&self.table)
+        .execute(&mut *tx)
+        .await
+        .map_err(FlowError::storage)?;
+        let matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+            SELECT 1 FROM flow_checkpoints WHERE name=$1 AND partition_count=$2
+            AND routing_version=1 AND generation=$3 AND source_type=$4 AND view_table=$5)",
+        )
+        .bind(name)
+        .bind(count)
+        .bind(generation)
+        .bind(A::TYPE)
+        .bind(&self.table)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(FlowError::storage)?;
+        if !matches {
+            return Err(FlowError::Invalid(format!(
+                "conflicting registration for {name}"
+            )));
+        }
+        tx.commit().await.map_err(FlowError::storage)?;
+        self.routing = Some(ProjectionRouting {
+            count,
+            version: 1,
+            generation,
+            source: A::TYPE.into(),
+            destination: self.table.clone(),
+        });
+        Ok(self)
+    }
+
     /// Records every row of the table that has no ownership record yet as written by this
     /// handler's subscription, at its current version, and returns how many it recorded. SQL:
     /// `flow_adopt_view_rows(table, subscription)`.
@@ -113,6 +178,11 @@ where
     where
         E: sqlx::PgExecutor<'e>,
     {
+        if self.routing.is_some() {
+            return Err(FlowError::Invalid(
+                "registered projections require a fresh view".into(),
+            ));
+        }
         let adopted: i64 = sqlx::query_scalar("SELECT flow_adopt_view_rows($1, $2)")
             .bind(&self.table)
             .bind(V::SUBSCRIPTION)
@@ -151,6 +221,10 @@ where
 {
     const NAME: &'static str = V::SUBSCRIPTION;
 
+    fn projection_routing(&self) -> Option<&ProjectionRouting> {
+        self.routing.as_ref()
+    }
+
     fn event_types(&self) -> Option<Vec<String>> {
         V::event_types()
     }
@@ -164,6 +238,11 @@ where
         let Some(view_id) = V::view_id(event) else {
             return Ok(());
         };
+        if self.routing.is_some() && view_id != event.aggregate_id {
+            return Err(EventHandlerError::other(FlowError::Invalid(
+                "registered views must use the aggregate ID".into(),
+            )));
+        }
         let pg = tx
             .backend::<PgTx>()
             .ok_or_else(|| EventHandlerError::other(ViewWriteError::NotPostgres))?;

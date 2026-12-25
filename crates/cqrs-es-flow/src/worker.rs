@@ -506,6 +506,14 @@ impl WorkerBuilder {
         let mut errors = self.errors;
         let mut names = std::collections::HashSet::new();
         for r in &self.handlers {
+            if r.projection_routing()
+                .is_some_and(|routing| routing.count != 1)
+            {
+                errors.push(format!(
+                    "subscription `{}` requires independent partition checkpoints",
+                    r.name()
+                ));
+            }
             if !names.insert(r.name()) {
                 errors.push(format!("subscription `{}` registered twice", r.name()));
             }

@@ -229,3 +229,9 @@ async fn option_bytes_and_missing_registry(pool: PgPool) {
     assert_eq!(s.registered, Some(false));
     assert_eq!(s.capture_options.unwrap(), ["", "a\\b"]);
 }
+
+drift_test!(
+    missing_routing,
+    "DROP FUNCTION flow_partition_v1(text,text,integer)",
+    SchemaDrift::ProjectionRouting
+);

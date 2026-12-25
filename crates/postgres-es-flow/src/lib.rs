@@ -51,6 +51,7 @@ mod diagnostics;
 mod forget;
 pub mod install;
 mod log;
+mod partition;
 mod prune;
 mod query;
 mod queue;
@@ -75,6 +76,7 @@ pub use forget::{
     forget_aggregate, tombstone_aggregate,
 };
 pub use install::{CaptureOptions, install_capture};
+pub use partition::partition_v1;
 pub use prune::{PruneOptions, PruneReport, prune, prune_in_transaction};
 pub use query::DiagnosticScan;
 

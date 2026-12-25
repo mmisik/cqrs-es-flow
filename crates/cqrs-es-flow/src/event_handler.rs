@@ -10,6 +10,7 @@ use futures::future::BoxFuture;
 
 use crate::error::EventHandlerError;
 use crate::log::{Filter, LogEvent};
+use crate::store::ProjectionRouting;
 use crate::tx::FlowTx;
 
 /// Handles log events inside the checkpoint transaction.
@@ -24,6 +25,11 @@ use crate::tx::FlowTx;
 pub trait EventHandler: Send + Sync + 'static {
     /// Subscription name. Stable: renaming it restarts the subscription from the beginning.
     const NAME: &'static str;
+
+    /// Backend registration for a stream-owned projection.
+    fn projection_routing(&self) -> Option<&ProjectionRouting> {
+        None
+    }
 
     /// Which events to receive.
     fn filter(&self) -> Filter;
@@ -42,6 +48,11 @@ pub trait EventHandler: Send + Sync + 'static {
 pub trait TypedEventHandler<A: Aggregate>: Send + Sync + 'static {
     /// Subscription name.
     const NAME: &'static str;
+
+    /// Backend registration for a stream-owned projection.
+    fn projection_routing(&self) -> Option<&ProjectionRouting> {
+        None
+    }
 
     /// Event types to receive; `None` means all of `A`'s events.
     fn event_types(&self) -> Option<Vec<String>> {
@@ -82,6 +93,10 @@ where
 {
     const NAME: &'static str = R::NAME;
 
+    fn projection_routing(&self) -> Option<&ProjectionRouting> {
+        self.inner.projection_routing()
+    }
+
     fn filter(&self) -> Filter {
         let filter = Filter::aggregate::<A>();
         match self.inner.event_types() {
@@ -98,6 +113,10 @@ where
 
 /// Object-safe form of [`EventHandler`], used by the worker registry.
 pub trait DynEventHandler: Send + Sync + 'static {
+    /// Backend registration for a stream-owned projection.
+    fn projection_routing(&self) -> Option<&ProjectionRouting> {
+        None
+    }
     /// Subscription name.
     fn name(&self) -> &'static str;
     /// Which events to receive.
@@ -111,6 +130,10 @@ pub trait DynEventHandler: Send + Sync + 'static {
 }
 
 impl<R: EventHandler> DynEventHandler for R {
+    fn projection_routing(&self) -> Option<&ProjectionRouting> {
+        EventHandler::projection_routing(self)
+    }
+
     fn name(&self) -> &'static str {
         R::NAME
     }

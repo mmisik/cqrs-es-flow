@@ -470,10 +470,12 @@ impl Worker {
         let span = tracing::info_span!("flow.subscription_batch", subscription = sub.name);
         async {
             loop {
-                let Some(mut tx) = store
-                    .begin_subscription(sub.name, self.inner.clock.now())
-                    .await?
-                else {
+                let now = self.inner.clock.now();
+                let open = match sub.handler.as_ref().and_then(|h| h.projection_routing()) {
+                    Some(routing) => store.begin_projection(sub.name, now, routing),
+                    None => store.begin_subscription(sub.name, now),
+                };
+                let Some(mut tx) = open.await? else {
                     return Ok(BatchOutcome {
                         kind: BatchKind::Blocked,
                         handled: handled_total,

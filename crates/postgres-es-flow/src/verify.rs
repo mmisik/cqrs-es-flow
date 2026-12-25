@@ -31,6 +31,9 @@ pub enum SchemaDrift {
         /// Changed version.
         version: i64,
     },
+    /// The checkpoint routing format or routing function is missing.
+    #[error("projection routing schema is missing or invalid")]
+    ProjectionRouting,
     /// The events relation is absent.
     #[error("events table is missing")]
     EventsTableMissing {
@@ -265,6 +268,21 @@ async fn verify_in_transaction(
                 version: migration.version,
             });
         }
+    }
+    let routing: bool = sqlx::query_scalar(
+        "SELECT to_regprocedure('flow_partition_v1(text,text,integer)') IS NOT NULL
+            AND EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('flow_checkpoints')
+                AND conname='flow_projection_routing' AND convalidated)
+            AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('flow_checkpoints')
+                AND NOT attisdropped AND (attname,atttypid) IN (
+                ('partition_count','integer'::regtype), ('routing_version','integer'::regtype),
+                ('generation','bigint'::regtype), ('source_type','text'::regtype), ('view_table','text'::regtype)))=5",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(SchemaDrift::Storage)?;
+    if !routing {
+        return Err(SchemaDrift::ProjectionRouting);
     }
     let table = events_table.to_owned();
     if !observed.events_table_exists {

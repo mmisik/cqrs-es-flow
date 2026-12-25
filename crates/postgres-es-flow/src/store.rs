@@ -198,7 +198,16 @@ impl FlowStore for PgFlowStore {
         name: &'a str,
         now: DateTime<Utc>,
     ) -> BoxFuture<'a, Result<Option<Box<dyn SubscriptionTx>>, FlowError>> {
-        Box::pin(subscription::begin(self, name, now))
+        Box::pin(subscription::begin(self, name, now, None))
+    }
+
+    fn begin_projection<'a>(
+        &'a self,
+        name: &'a str,
+        now: DateTime<Utc>,
+        routing: &'a cqrs_es_flow::store::ProjectionRouting,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn SubscriptionTx>>, FlowError>> {
+        Box::pin(subscription::begin(self, name, now, Some(routing)))
     }
 
     fn wait_for_log(&self, max: Duration) -> BoxFuture<'_, ()> {
