@@ -52,13 +52,13 @@ impl EventHandler for Totals {
     }
 }
 
-type Streams = BTreeMap<String, Vec<(String, CounterDeltaEvent)>>;
+pub(super) type Streams = BTreeMap<String, Vec<(String, CounterDeltaEvent)>>;
 
 pub(super) async fn run<S: EventStore<DeterministicCounter>>(
     pool: &PgPool,
     traffic: Traffic,
     store: impl Fn() -> S,
-) {
+) -> Streams {
     let cqrs = CqrsFramework::new(store(), vec![], ());
     let expected = submit(&cqrs, traffic).await;
     let count = i64::try_from(expected.values().map(Vec::len).sum::<usize>()).unwrap();
@@ -67,7 +67,8 @@ pub(super) async fn run<S: EventStore<DeterministicCounter>>(
     }
     check_capture(pool, count).await;
     project(pool, count).await;
-    verify(pool, traffic, store(), expected).await;
+    verify(pool, traffic, store(), &expected).await;
+    expected
 }
 
 async fn submit<S: EventStore<DeterministicCounter>>(
@@ -151,7 +152,7 @@ async fn check_capture(pool: &PgPool, count: i64) {
     assert_eq!(matched, count);
 }
 
-async fn project(pool: &PgPool, count: i64) {
+pub(super) async fn project(pool: &PgPool, count: i64) {
     sqlx::query("CREATE TABLE totals (id text PRIMARY KEY, seq bigint, total bigint)")
         .execute(pool)
         .await
@@ -171,19 +172,19 @@ async fn project(pool: &PgPool, count: i64) {
     .await;
 }
 
-async fn verify<S: EventStore<DeterministicCounter>>(
+pub(super) async fn verify<S: EventStore<DeterministicCounter>>(
     pool: &PgPool,
     traffic: Traffic,
     reader: S,
-    expected: Streams,
+    expected: &Streams,
 ) {
     for (id, deltas) in expected {
-        let (state, sequence) = full_replay_oracle::<DeterministicCounter>(pool, &id).await;
+        let (state, sequence) = full_replay_oracle::<DeterministicCounter>(pool, id).await;
         let rows: Vec<(String, sqlx::types::Json<CounterDeltaEvent>)> = sqlx::query_as(
             "SELECT metadata->>'flow.command_id', payload FROM events
              WHERE aggregate_id = $1 ORDER BY sequence",
         )
-        .bind(&id)
+        .bind(id)
         .fetch_all(pool)
         .await
         .unwrap();
@@ -191,18 +192,15 @@ async fn verify<S: EventStore<DeterministicCounter>>(
             .into_iter()
             .map(|(key, event)| (key, event.0))
             .collect();
-        assert_eq!(actual, deltas, "stream {id}");
+        assert_eq!(&actual, deltas, "stream {id}");
         let total: u64 = deltas
             .iter()
             .map(|(_, CounterDeltaEvent::Incremented { delta })| delta)
             .sum();
         assert_eq!(state.total, total);
-        assert_eq!(
-            *reader.load_aggregate(&id).await.unwrap().aggregate(),
-            state
-        );
+        assert_eq!(*reader.load_aggregate(id).await.unwrap().aggregate(), state);
         let projected: (i64, i64) = sqlx::query_as("SELECT seq, total FROM totals WHERE id = $1")
-            .bind(&id)
+            .bind(id)
             .fetch_one(pool)
             .await
             .unwrap();
