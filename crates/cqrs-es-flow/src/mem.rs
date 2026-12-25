@@ -567,6 +567,7 @@ impl FlowStore for MemFlowStore {
             name: name.to_owned(),
             position: r.position,
             parked: r.parked,
+            parked_position: None,
             attempts: r.attempts,
             last_error: r.last_error.clone(),
             retry_at: r.retry_at,

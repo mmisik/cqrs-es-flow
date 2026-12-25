@@ -1,6 +1,8 @@
 use super::*;
 use cqrs_es_flow::store::{FailureOutcome, ProjectionRouting, SubscriptionFailure};
+use cqrs_es_flow::{ConsistencyToken, consistency::WaitError};
 use postgres_es_flow::partition_v1;
+use sqlx::{Connection, PgConnection};
 use tokio::sync::{Barrier, mpsc, oneshot};
 
 fn ids() -> Vec<String> {
@@ -12,6 +14,14 @@ fn ids() -> Vec<String> {
                 .unwrap()
         })
         .collect()
+}
+
+// SQLx shares a connection budget across test databases. Keep intentional
+// blockers outside that budget while a worker needs another connection.
+async fn blocker(pool: &PgPool) -> PgConnection {
+    PgConnection::connect_with(&pool.connect_options())
+        .await
+        .unwrap()
 }
 
 async fn registered(pool: &PgPool) -> PgViewHandler<Counter, Tally> {
@@ -220,13 +230,19 @@ async fn delayed_commit_and_missing_predecessor_cannot_be_skipped(pool: PgPool) 
     let _fixture = setup(&pool, "json").await;
     let ids = ids();
     let rt = worker(&pool, registered(&pool).await);
-    let mut older = pool.begin().await.unwrap();
+    let mut conn = blocker(&pool).await;
+    let mut older = conn.begin().await.unwrap();
     common::insert_event(&mut older, "Other", "slow", 1)
         .await
         .unwrap();
     add(&cqrs(&pool), &ids[0], 1).await;
     rt.run_once().await.unwrap();
     assert!(row(&pool, &ids[0]).await.is_none());
+    let target = store(&pool).committed_head().await.unwrap().unwrap();
+    assert!(matches!(
+        failed_read(&pool, target).await,
+        WaitError::Timeout { .. }
+    ));
     older.commit().await.unwrap();
     horizon(&pool).await;
     rt.run_once().await.unwrap();
@@ -244,6 +260,11 @@ async fn delayed_commit_and_missing_predecessor_cannot_be_skipped(pool: PgPool) 
     assert!(state.parked);
     assert_eq!(state.position, first);
     assert!(state.last_error.unwrap().contains("predecessor"));
+    let bad = store(&pool).committed_head().await.unwrap().unwrap();
+    assert!(
+        matches!(failed_read(&pool, bad).await, WaitError::SourceParked { last_error: Some(msg), .. } if msg.contains("predecessor"))
+    );
+    wait(&pool, target).await;
 }
 
 #[sqlx::test(migrations = false)]
@@ -393,7 +414,8 @@ async fn provisioning_covers_in_flight_and_subsequent_captures(pool: PgPool) {
     let ids = ids();
     let commands = cqrs(&pool);
     add(&commands, &ids[0], 1).await;
-    let mut writer = pool.begin().await.unwrap();
+    let mut conn = blocker(&pool).await;
+    let mut writer = conn.begin().await.unwrap();
     // Clone a valid event envelope under a second stream and hold the
     // capture transaction across first registration.
     sqlx::query("INSERT INTO events SELECT aggregate_type,$1,sequence,event_type,event_version,payload,metadata
@@ -416,8 +438,211 @@ async fn provisioning_covers_in_flight_and_subsequent_captures(pool: PgPool) {
     for id in &ids[..3] {
         assert_eq!(row(&pool, id).await.unwrap().0, 1);
     }
-    // No implicit logical coverage until all partitions can prove a prefix.
+
     let logical = store(&pool).subscription("tally").await.unwrap().unwrap();
-    assert!(logical.parked);
-    assert_eq!(logical.position, LogPosition::START);
+    assert!(!logical.parked);
+    assert_eq!(
+        Some(logical.position),
+        store(&pool).committed_head().await.unwrap()
+    );
+}
+
+// A failed wait must never dispatch the application query.
+struct Forbidden;
+impl QueryHandler<GetTally> for Forbidden {
+    async fn handle(&self, _: GetTally) -> Result<Option<Tally>, PersistenceError> {
+        unreachable!("query dispatched after a failed wait")
+    }
+    fn sources(&self) -> Sources {
+        Sources::new().view::<Counter, Tally>()
+    }
+}
+
+async fn failed_read(pool: &PgPool, target: LogPosition) -> WaitError {
+    let reads = QueryHandle::new(Forbidden).with_consistency(
+        Consistency::new(Arc::new(store(pool))).with_timeout(Duration::from_millis(300)),
+    );
+    let Err(QueryError::Wait(error)) = reads
+        .ask_after(GetTally(String::new()), ConsistencyToken::new(target))
+        .await
+    else {
+        unreachable!("expected a consistency error")
+    };
+    error
+}
+
+async fn wait(pool: &PgPool, target: LogPosition) {
+    Consistency::new(Arc::new(store(pool)))
+        .with_timeout(Duration::from_secs(3))
+        .wait(
+            &Sources::new().view::<Counter, Tally>(),
+            ConsistencyToken::new(target),
+        )
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn wait_needs_every_partition_including_filtered_and_empty_ones(pool: PgPool) {
+    let _fixture = setup(&pool, "json").await;
+    let db = store(&pool);
+    let rt = worker(&pool, registered(&pool).await);
+    let id = &ids()[0];
+    add(&cqrs(&pool), id, 1).await;
+    let mut writer = pool.begin().await.unwrap();
+    for n in 1..=3 {
+        common::insert_event(&mut writer, "Other", "filtered", n)
+            .await
+            .unwrap();
+    }
+    writer.commit().await.unwrap();
+    horizon(&pool).await;
+    let head = db.committed_head().await.unwrap().unwrap();
+    let mut conn = blocker(&pool).await;
+    let mut hold = conn.begin().await.unwrap();
+    sqlx::query("SELECT FROM flow_checkpoints WHERE partition_id=0 FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    rt.run_once().await.unwrap();
+    for p in 1..4 {
+        assert_eq!(
+            db.partition_status("tally", 7, p).await.unwrap().position,
+            head
+        );
+    }
+    assert!(
+        matches!(failed_read(&pool, head).await, WaitError::Timeout { behind, .. }
+            if behind == [("tally", LogPosition::START)])
+    );
+    assert_eq!(
+        db.sample_worker_metrics("tally", Utc::now())
+            .await
+            .unwrap()
+            .handled,
+        Some(LogPosition::START)
+    );
+    hold.rollback().await.unwrap();
+    rt.run_once().await.unwrap();
+    let reads = QueryHandle::new(TallyReader(repo(&pool))).with_consistency(
+        Consistency::new(Arc::new(db.clone())).with_timeout(Duration::from_secs(3)),
+    );
+    let tally = reads
+        .ask_after(GetTally(id.clone()), ConsistencyToken::new(head))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tally.ns, [1]);
+    assert_eq!(
+        db.sample_worker_metrics("tally", Utc::now())
+            .await
+            .unwrap()
+            .handled,
+        Some(head)
+    );
+    sqlx::query("DELETE FROM flow_checkpoints WHERE partition_id=3")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        failed_read(&pool, head).await,
+        WaitError::UnknownSource { name: "tally" }
+    ));
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn retired_workers_cannot_cover_a_replacement_generation(pool: PgPool) {
+    let _fixture = setup(&pool, "json").await;
+    let db = store(&pool);
+    let old = registered(&pool).await;
+    let mut writer = pool.begin().await.unwrap();
+    common::insert_event(&mut writer, "Other", "filtered", 1)
+        .await
+        .unwrap();
+    writer.commit().await.unwrap();
+    horizon(&pool).await;
+    let head = db.committed_head().await.unwrap().unwrap();
+    worker(&pool, registered(&pool).await)
+        .run_once()
+        .await
+        .unwrap();
+    wait(&pool, head).await;
+    // Simulate an offline replacement with a fresh ledger (no view rows).
+    sqlx::raw_sql(
+        "BEGIN; DELETE FROM flow_checkpoints WHERE projection_name='tally';
+        DELETE FROM flow_checkpoints WHERE name='tally'; COMMIT;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        failed_read(&pool, head).await,
+        WaitError::UnknownSource { .. }
+    ));
+    let new = handler().register_partitions(&pool, 4, 8).await.unwrap();
+    for id in 0..4 {
+        assert!(
+            db.begin_partition("tally", Utc::now(), old.projection_routing().unwrap(), id)
+                .await
+                .is_err()
+        );
+    }
+    assert!(matches!(
+        failed_read(&pool, head).await,
+        WaitError::Timeout { .. }
+    ));
+    worker(&pool, new).run_once().await.unwrap();
+    wait(&pool, head).await;
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn partial_filtered_batch_does_not_cover_the_next_row_in_the_same_transaction(pool: PgPool) {
+    let _fixture = setup(&pool, "json").await;
+    let db = store(&pool);
+    let view = registered(&pool).await;
+    let route = view.projection_routing().unwrap();
+    let mut writer = pool.begin().await.unwrap();
+    for n in 1..=2 {
+        common::insert_event(&mut writer, "Other", "filtered", n)
+            .await
+            .unwrap();
+    }
+    writer.commit().await.unwrap();
+    horizon(&pool).await;
+    let head = db.committed_head().await.unwrap().unwrap();
+    let owner = partition_v1("Other", "filtered", 4).unwrap();
+    for id in 0..4 {
+        if id != owner {
+            db.begin_partition("tally", Utc::now(), route, id)
+                .await
+                .unwrap();
+        }
+    }
+    let mut tx = db
+        .begin_partition("tally", Utc::now(), route, owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = tx.read_batch(1).await.unwrap()[0].position;
+    assert_eq!(first.tx, head.tx);
+    assert!(first < head);
+    tx.advance(first).await.unwrap();
+    tx.commit().await.unwrap();
+    // A parked sibling already past the target must not mask this lag.
+    db.record_partition_failure(
+        "tally",
+        7,
+        (owner + 1) % 4,
+        head,
+        SubscriptionFailure::new("later", Utc::now(), RetryPolicy::default()).with_park_now(true),
+    )
+    .await
+    .unwrap();
+    wait(&pool, first).await;
+    assert!(matches!(
+        failed_read(&pool, head).await,
+        WaitError::Timeout { .. }
+    ));
+    worker(&pool, view).run_once().await.unwrap();
+    wait(&pool, head).await;
 }

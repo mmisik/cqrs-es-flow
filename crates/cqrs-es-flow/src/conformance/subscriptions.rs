@@ -22,6 +22,7 @@ fn fresh(name: &str) -> SubscriptionInfo {
         name: name.to_owned(),
         position: LogPosition::START,
         parked: false,
+        parked_position: None,
         attempts: 0,
         last_error: None,
         retry_at: None,

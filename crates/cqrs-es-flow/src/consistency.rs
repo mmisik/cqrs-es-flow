@@ -420,7 +420,9 @@ impl Consistency {
                 let answer = tokio::time::timeout(remaining, self.store.subscription(name)).await;
                 *status = match answer {
                     Ok(Ok(Some(info))) if info.position >= target => Status::Done,
-                    Ok(Ok(Some(info))) if info.parked => {
+                    Ok(Ok(Some(info)))
+                        if info.parked && info.parked_position.is_none_or(|p| p < target) =>
+                    {
                         return Err(WaitError::SourceParked {
                             name,
                             last_error: info.last_error,
@@ -453,6 +455,11 @@ impl Consistency {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             tokio::time::sleep(delay.min(remaining)).await;
+            // A final zero-budget database poll would replace a known
+            // missing/behind status with a spurious storage failure.
+            if Instant::now() >= deadline {
+                return Err(Self::give_up(status, started.elapsed()));
+            }
             delay = (delay * 2).min(self.poll.max);
         }
     }
@@ -715,6 +722,17 @@ mod tests {
             Duration::from_millis(500),
             "the last sleep is cut to the deadline"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_does_not_start_another_poll() {
+        let fake = Fake::with(&[("a", vec![Answer::Missing, Answer::Hang])]);
+        let result = consistency(&fake)
+            .with_timeout(Duration::from_millis(5))
+            .wait(&one("a"), token(1, 1))
+            .await;
+        assert!(matches!(result, Err(WaitError::UnknownSource { .. })));
+        assert_eq!(fake.calls("a"), 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -426,6 +426,9 @@ pub(crate) async fn ensure_checkpoint(
 ///    transaction; it returns `None` and counts `flow_subscription_contended_total`. The
 ///    parked/retry state is re-checked on the locked row, whose checkpoint is the authority
 ///    (a competing consumer may have advanced it since step 1).
+/// 4. If the partition probe proved the interval empty, commit its coverage
+///    under the lock only if the checkpoint still matches. Return `None`
+///    because there is no batch for the worker to handle.
 pub(crate) async fn begin(
     store: &PgFlowStore,
     name: &str,
@@ -469,13 +472,11 @@ pub(crate) async fn begin(
     if seen.blocked {
         return Ok(None);
     }
-    let readable = log::peek(&mut conn, seen.position, partition)
-        .await?
-        .is_some();
+    let probe = log::peek(&mut conn, seen.position, partition).await?;
     drop(conn);
 
     let mut tx = pool.begin().await.map_err(FlowError::storage)?;
-    if !readable {
+    if matches!(probe, log::Probe::Idle) {
         let tx: Box<dyn SubscriptionTx> = Box::new(PgTx {
             tx,
             name: name.to_owned(),
@@ -499,6 +500,27 @@ pub(crate) async fn begin(
     };
     let checkpoint_key = locked.try_get("name").map_err(FlowError::storage)?;
     let locked = decode_checkpoint(&locked, routing, partition.is_some())?;
+    if locked.from_future {
+        return Err(FlowError::Invalid(crate::restore::RESTORE_PENDING.into()));
+    }
+    if let log::Probe::Cover(head) = probe {
+        // The proof belongs to this exact checkpoint incarnation and cursor.
+        // Another worker may have progressed or failed since the probe.
+        if !locked.blocked
+            && locked.position == seen.position
+            && row.try_get::<&str, _>("name").map_err(FlowError::storage)? == checkpoint_key
+        {
+            sqlx::query(ADVANCE_SQL)
+                .bind(&checkpoint_key)
+                .bind(head.tx.to_string())
+                .bind(head.position)
+                .execute(&mut *tx)
+                .await
+                .map_err(FlowError::storage)?;
+            tx.commit().await.map_err(FlowError::storage)?;
+        }
+        return Ok(None);
+    }
     if locked.blocked {
         return Ok(None);
     }
@@ -589,7 +611,10 @@ async fn anything_readable(store: &PgFlowStore) -> Result<bool, FlowError> {
         tx: log::parse_xid(&tx)?,
         position,
     };
-    Ok(log::peek(&mut conn, after, None).await?.is_some())
+    Ok(matches!(
+        log::peek(&mut conn, after, None).await?,
+        log::Probe::Deliver
+    ))
 }
 
 /// Shared between clones of a [`PgFlowStore`].
@@ -874,18 +899,42 @@ pub(crate) async fn write_position(
     .await
 }
 
+// Resolve a source in one snapshot. Unique, nonnegative child IDs plus
+// the range and count checks prove completeness. Sort xid8 before casting.
+// The least covered parked child decides which targets are blocked.
+pub(crate) const COVERAGE: &str = "
+SELECT c.tx, c.position, c.parked, c.attempts, c.last_error, c.retry_at,
+       NULL::xid8 AS parked_tx, NULL::bigint AS parked_pos
+  FROM flow_checkpoints c WHERE c.name=$1 AND coalesce(c.partition_count,1)=1
+UNION ALL
+SELECT covered_tx, covered_pos, parked, attempts, last_error, retry_at,
+       CASE WHEN parked THEN tx END, CASE WHEN parked THEN position END
+  FROM (
+    SELECT first_value(p.tx) OVER coverage AS covered_tx,
+           first_value(p.position) OVER coverage AS covered_pos,
+           count(*) OVER () AS present, c.partition_count,
+           p.tx, p.position, p.parked, p.attempts, p.last_error, p.retry_at
+      FROM flow_checkpoints c JOIN flow_checkpoints p
+        ON p.projection_name=c.name AND p.projection_generation=c.generation
+     WHERE c.name=$1 AND c.partition_count>1 AND c.partitions_ready
+       AND p.partition_id<c.partition_count
+    WINDOW coverage AS (ORDER BY p.tx,p.position)
+     ORDER BY p.parked DESC, p.tx, p.position, p.partition_id LIMIT 1
+  ) parts WHERE present=partition_count";
+
 pub(crate) async fn info(
     store: &PgFlowStore,
     name: &str,
 ) -> Result<Option<SubscriptionInfo>, FlowError> {
-    let row = sqlx::query(
-        "SELECT tx::text AS tx, position, parked, attempts, last_error, retry_at
-           FROM flow_checkpoints WHERE name = $1",
-    )
-    .bind(name)
-    .fetch_optional(&store.pool)
-    .await
-    .map_err(FlowError::storage)?;
+    let sql = format!(
+        "SELECT tx::text, position, parked, attempts, last_error, retry_at,
+                       parked_tx::text, parked_pos FROM ({COVERAGE}) progress"
+    );
+    let row = sqlx::query(&sql)
+        .bind(name)
+        .fetch_optional(&store.pool)
+        .await
+        .map_err(FlowError::storage)?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -895,8 +944,17 @@ pub(crate) async fn info(
         log::parse_xid(&tx)?,
         row.try_get("position").map_err(FlowError::storage)?,
     );
+    let parked_tx: Option<String> = row.try_get("parked_tx").map_err(FlowError::storage)?;
+    let parked_position = match parked_tx {
+        Some(tx) => Some(LogPosition::new(
+            log::parse_xid(&tx)?,
+            row.try_get("parked_pos").map_err(FlowError::storage)?,
+        )),
+        None => None,
+    };
     Ok(Some(
         SubscriptionInfo::new(name, position)
+            .with_parked_position(parked_position)
             .with_parked(row.try_get("parked").map_err(FlowError::storage)?)
             .with_attempts(u32::try_from(attempts).unwrap_or(0))
             .with_last_error(row.try_get("last_error").map_err(FlowError::storage)?)

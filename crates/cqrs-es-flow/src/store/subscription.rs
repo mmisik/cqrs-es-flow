@@ -153,10 +153,17 @@ impl FailureOutcome {
 pub struct SubscriptionInfo {
     /// Name.
     pub name: String,
-    /// Checkpoint.
+    /// Committed checkpoint. For partitioned sources this is the minimum
+    /// coverage of all partitions in the active generation.
     pub position: LogPosition,
-    /// Whether it is parked on a failing event.
+    /// Whether the subscription or any of its partitions is parked.
+    /// For partitioned sources the failure details describe the least
+    /// advanced parked partition, or the least advanced child if healthy.
     pub parked: bool,
+    /// Least coverage among parked partitions. For an ordered subscription
+    /// the ordinary checkpoint alone determines whether a wait is blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_position: Option<LogPosition>,
     /// Consecutive failures on the event after the checkpoint.
     pub attempts: u32,
     /// Last error.
@@ -172,10 +179,17 @@ impl SubscriptionInfo {
             name: name.into(),
             position,
             parked: false,
+            parked_position: None,
             attempts: 0,
             last_error: None,
             retry_at: None,
         }
+    }
+
+    /// Sets the earliest parked partition checkpoint.
+    pub fn with_parked_position(mut self, position: Option<LogPosition>) -> Self {
+        self.parked_position = position;
+        self
     }
 
     /// Sets [`parked`](Self::parked).

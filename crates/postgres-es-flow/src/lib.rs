@@ -110,7 +110,7 @@ pub mod __sql {
     }
     /// Partition peek with the same parameters.
     pub fn partition_peek(count: i32) -> String {
-        crate::log::partition_sql(PEEK, count)
+        crate::log::partition_probe_sql(count)
     }
     /// The `latest_position` lookup (`$1` aggregate type, `$2` aggregate id).
     pub fn latest_position() -> &'static str {

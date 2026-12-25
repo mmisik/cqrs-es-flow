@@ -219,18 +219,57 @@ pub(crate) async fn read_batch(
     Ok(batch)
 }
 
-/// Lock-free: the position of the first readable event after `after`, if any.
+/// Lock-free probe. An empty partition can cover the readable head only
+/// when both the negative lookup and the bound use the same snapshot.
+/// Keep the scalar ORDER BY ... LIMIT 1 probe (see PEEK_SQL).
+pub(crate) enum Probe {
+    Idle,
+    Deliver,
+    Cover(LogPosition),
+}
+
+pub(crate) fn partition_probe_sql(count: i32) -> String {
+    format!(
+        "SELECT h.tx::text, h.position, ({}) IS NOT NULL AS pending
+               FROM flow_log h
+              WHERE (h.tx,h.position) > ($1::text::xid8,$2)
+                AND h.tx < pg_snapshot_xmin(pg_current_snapshot())
+              ORDER BY h.tx DESC,h.position DESC LIMIT 1",
+        partition_sql(PEEK_SQL, count)
+    )
+}
+
 pub(crate) async fn peek(
     conn: &mut PgConnection,
     after: LogPosition,
     partition: Option<Partition>,
-) -> Result<Option<i64>, FlowError> {
-    let sql = partition.map(|p| partition_sql(PEEK_SQL, p.count));
-    let mut query = sqlx::query_scalar(sql.as_deref().unwrap_or(PEEK_SQL))
-        .bind(after.tx.to_string())
-        .bind(after.position);
+) -> Result<Probe, FlowError> {
     if let Some(p) = partition {
-        query = query.bind(p.id);
+        let sql = partition_probe_sql(p.count);
+        let head: Option<(String, i64, bool)> = sqlx::query_as(&sql)
+            .bind(after.tx.to_string())
+            .bind(after.position)
+            .bind(p.id)
+            .fetch_optional(conn)
+            .await
+            .map_err(FlowError::storage)?;
+        return Ok(match head {
+            None => Probe::Idle,
+            Some((_, _, true)) => Probe::Deliver,
+            Some((tx, position, false)) => {
+                Probe::Cover(LogPosition::new(parse_xid(&tx)?, position))
+            }
+        });
     }
-    query.fetch_optional(conn).await.map_err(FlowError::storage)
+    let next: Option<i64> = sqlx::query_scalar(PEEK_SQL)
+        .bind(after.tx.to_string())
+        .bind(after.position)
+        .fetch_optional(conn)
+        .await
+        .map_err(FlowError::storage)?;
+    Ok(if next.is_some() {
+        Probe::Deliver
+    } else {
+        Probe::Idle
+    })
 }

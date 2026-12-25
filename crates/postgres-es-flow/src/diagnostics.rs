@@ -45,7 +45,7 @@ FROM (SELECT coalesce(max(n)::float8 / sum(n)::float8, 0) AS share,
 LEFT JOIN (SELECT tx, position FROM flow_log ORDER BY tx DESC, position DESC LIMIT 1) captured ON true
 LEFT JOIN (SELECT tx, position FROM flow_log WHERE tx < pg_snapshot_xmin(pg_current_snapshot())
            ORDER BY tx DESC, position DESC LIMIT 1) readable ON true
-LEFT JOIN flow_checkpoints c ON c.name=$1";
+";
 
 #[derive(sqlx::FromRow)]
 struct Sample {
@@ -107,7 +107,11 @@ impl PgFlowStore {
         now: DateTime<Utc>,
     ) -> Result<WorkerProgress, FlowError> {
         let mut conn = self.worker_connection().await?;
-        let row: Sample = sqlx::query_as(SAMPLE)
+        let sql = format!(
+            "{SAMPLE} LEFT JOIN ({}) c ON true",
+            crate::subscription::COVERAGE
+        );
+        let row: Sample = sqlx::query_as(&sql)
             .bind(subscription)
             .bind(self.options.use_worker_clock.then_some(now))
             .fetch_one(&mut *conn)
