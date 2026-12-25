@@ -387,7 +387,6 @@ pub(crate) async fn finish_step(
         return Err(FlowError::ClaimLost);
     }
     let from_step: String = row.try_get("step").map_err(storage)?;
-    let snapshot: Option<String> = row.try_get("snap").map_err(storage)?;
     let db_now: DateTime<Utc> = row.try_get("db_now").map_err(storage)?;
     let t = if store.options.use_worker_clock {
         now
@@ -404,96 +403,13 @@ pub(crate) async fn finish_step(
             next,
             ..
         } => {
-            // A poll round: a timer back into the same step with nothing changed. It writes no
-            // history; `polls` counts it.
-            let old_state: Value = row.try_get("state").map_err(storage)?;
-            let old_compensating: bool = row.try_get("compensating").map_err(storage)?;
-            let polls: i32 = row.try_get("polls").map_err(storage)?;
-            let quiet = matches!(next, NextRun::At { .. })
-                && from_step == step
-                && old_compensating == compensating
-                && old_state == state;
-            let polls = if quiet { polls.saturating_add(1) } else { 0 };
-            let (kind, status, run_at, wake, arm) = match next {
-                NextRun::Remote {
-                    command, check_at, ..
-                } => {
-                    let transition: i64 = row.try_get("transitions").map_err(storage)?;
-                    crate::shards::messages::enqueue(
-                        &mut tx,
-                        id,
-                        transition,
-                        row.try_get("saga").map_err(storage)?,
-                        &from_step,
-                        *command,
-                    )
-                    .await?;
-                    ("remote", "ready", Some(check_at), Wake::Timer, None)
-                }
-                NextRun::Now => ("now", "ready", Some(t), Wake::Continued, None),
-                NextRun::At { at, wake_on, .. } => (
-                    "timer",
-                    "ready",
-                    Some(at),
-                    Wake::Timer,
-                    wake_on.map(|on| (on, ArmKind::Hint)),
-                ),
-                NextRun::Wait { on, until, .. } => (
-                    "wait",
-                    "waiting",
-                    until,
-                    Wake::WaitExpired,
-                    Some((on, ArmKind::Wait)),
-                ),
-                _ => return Err(unsupported("this next-run kind")),
+            let advance = Advance {
+                step,
+                state,
+                compensating,
+                next,
             };
-            let transitions: i64 = sqlx::query(
-                "UPDATE flow_sagas
-                    SET step = $2, state = $3, compensating = $4, status = $5, run_at = $6,
-                        wake = $7, transitions = transitions + 1, attempts = 0, last_error = NULL,
-                        claim_token = NULL, claimed_until = NULL, updated_at = $8,
-                        claim_snapshot = NULL, polls = $9
-                  WHERE id = $1
-                  RETURNING transitions",
-            )
-            .bind(id)
-            .bind(&step)
-            .bind(&state)
-            .bind(compensating)
-            .bind(status)
-            .bind(run_at)
-            .bind(serde_json::to_value(&wake)?)
-            .bind(t)
-            .bind(polls)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(storage)?
-            .try_get(0)
-            .map_err(storage)?;
-            if !quiet {
-                history(
-                    &mut tx,
-                    t,
-                    id,
-                    "step.advanced",
-                    Some(&step),
-                    json!({ "from": from_step, "to": step, "next": kind }),
-                )
-                .await?;
-            }
-            if let Some((on, arm_kind)) = arm {
-                arm_wait(
-                    &mut tx,
-                    id,
-                    arm_kind,
-                    &on,
-                    transitions,
-                    snapshot.as_deref(),
-                    matched_to,
-                    t,
-                )
-                .await?;
-            }
+            advance_step(&mut tx, &row, id, &from_step, advance, matched_to, t).await?;
         }
         StepRecord::Completed => {
             sqlx::query(
@@ -569,6 +485,142 @@ pub(crate) async fn finish_step(
         _ => return Err(unsupported("this step record")),
     }
     tx.commit().await.map_err(storage)
+}
+
+struct Advance {
+    step: String,
+    state: Value,
+    compensating: bool,
+    next: NextRun,
+}
+
+struct Schedule {
+    kind: &'static str,
+    status: &'static str,
+    run_at: Option<DateTime<Utc>>,
+    wake: Wake,
+    arm: Option<(AwaitSpec, ArmKind)>,
+}
+
+async fn advance_step(
+    conn: &mut PgConnection,
+    row: &PgRow,
+    id: Uuid,
+    from_step: &str,
+    advance: Advance,
+    matched_to: LogPosition,
+    now: DateTime<Utc>,
+) -> Result<(), FlowError> {
+    let Advance {
+        step,
+        state,
+        compensating,
+        next,
+    } = advance;
+    let snapshot: Option<String> = row.try_get("snap").map_err(storage)?;
+    // A poll round: a timer back into the same step with nothing changed. It writes no
+    // history; `polls` counts it.
+    let old_state: Value = row.try_get("state").map_err(storage)?;
+    let old_compensating: bool = row.try_get("compensating").map_err(storage)?;
+    let polls: i32 = row.try_get("polls").map_err(storage)?;
+    let quiet = matches!(next, NextRun::At { .. })
+        && from_step == step
+        && old_compensating == compensating
+        && old_state == state;
+    let polls = if quiet { polls.saturating_add(1) } else { 0 };
+    let schedule = match next {
+        NextRun::Remote {
+            command, check_at, ..
+        } => {
+            let transition: i64 = row.try_get("transitions").map_err(storage)?;
+            crate::shards::messages::enqueue(
+                conn,
+                id,
+                transition,
+                row.try_get("saga").map_err(storage)?,
+                from_step,
+                *command,
+            )
+            .await?;
+            Schedule {
+                kind: "remote",
+                status: "ready",
+                run_at: Some(check_at),
+                wake: Wake::Timer,
+                arm: None,
+            }
+        }
+        NextRun::Now => Schedule {
+            kind: "now",
+            status: "ready",
+            run_at: Some(now),
+            wake: Wake::Continued,
+            arm: None,
+        },
+        NextRun::At { at, wake_on, .. } => Schedule {
+            kind: "timer",
+            status: "ready",
+            run_at: Some(at),
+            wake: Wake::Timer,
+            arm: wake_on.map(|on| (on, ArmKind::Hint)),
+        },
+        NextRun::Wait { on, until, .. } => Schedule {
+            kind: "wait",
+            status: "waiting",
+            run_at: until,
+            wake: Wake::WaitExpired,
+            arm: Some((on, ArmKind::Wait)),
+        },
+        _ => return Err(unsupported("this next-run kind")),
+    };
+    let transitions: i64 = sqlx::query(
+        "UPDATE flow_sagas
+                    SET step = $2, state = $3, compensating = $4, status = $5, run_at = $6,
+                        wake = $7, transitions = transitions + 1, attempts = 0, last_error = NULL,
+                        claim_token = NULL, claimed_until = NULL, updated_at = $8,
+                        claim_snapshot = NULL, polls = $9
+                  WHERE id = $1
+                  RETURNING transitions",
+    )
+    .bind(id)
+    .bind(&step)
+    .bind(&state)
+    .bind(compensating)
+    .bind(schedule.status)
+    .bind(schedule.run_at)
+    .bind(serde_json::to_value(&schedule.wake)?)
+    .bind(now)
+    .bind(polls)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(storage)?
+    .try_get(0)
+    .map_err(storage)?;
+    if !quiet {
+        history(
+            conn,
+            now,
+            id,
+            "step.advanced",
+            Some(&step),
+            json!({ "from": from_step, "to": step, "next": schedule.kind }),
+        )
+        .await?;
+    }
+    if let Some((on, arm_kind)) = schedule.arm {
+        arm_wait(
+            conn,
+            id,
+            arm_kind,
+            &on,
+            transitions,
+            snapshot.as_deref(),
+            matched_to,
+            now,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Makes sure the matcher's checkpoint row exists, locks it, and returns where the matcher

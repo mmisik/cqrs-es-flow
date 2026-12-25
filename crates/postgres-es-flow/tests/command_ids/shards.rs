@@ -64,7 +64,9 @@ fn manifest() -> Ownership {
         shard: "B".into(),
         generation: 7,
     });
-    Ownership::new(4, shards.into(), routes).unwrap()
+    Ownership::new(4, shards.into(), routes)
+        .unwrap()
+        .require_snapshots()
 }
 
 async fn place(route: &Routed<'_, App>) -> Executed {
@@ -261,6 +263,24 @@ async fn fixed() {
     drain(healthy.app, &[&healthy.id]).await;
 }
 
+async fn partitioned_tables(pool: &PgPool) {
+    for (table, ddl) in [
+        ("events", EVENTS_DDL),
+        ("aggregate_snapshots", SNAPSHOTS_DDL),
+    ] {
+        let mut sql = format!("{ddl} PARTITION BY HASH (aggregate_type, aggregate_id);");
+        for i in 0..4 {
+            sql.push_str(&format!(
+                "CREATE TABLE {table}_p{i} PARTITION OF {table} FOR VALUES WITH (MODULUS 4, REMAINDER {i});"
+            ));
+        }
+        sqlx::raw_sql(&sql).execute(pool).await.unwrap();
+    }
+    postgres_es_flow::install_capture(pool, "events", Default::default())
+        .await
+        .unwrap();
+}
+
 async fn stores(phase: &str) -> BTreeMap<String, PgFlowStore> {
     let mut stores = BTreeMap::new();
     for name in ["A", "B"] {
@@ -272,8 +292,12 @@ async fn stores(phase: &str) -> BTreeMap<String, PgFlowStore> {
             .unwrap();
         if phase == "prepare" {
             postgres_es_flow::migrate(&pool).await.unwrap();
-            setup(&pool).await;
-            sqlx::query(SNAPSHOTS_DDL).execute(&pool).await.unwrap();
+            if std::env::var_os("FLOW_PARTITIONED").is_some() {
+                partitioned_tables(&pool).await;
+            } else {
+                setup(&pool).await;
+                sqlx::query(SNAPSHOTS_DDL).execute(&pool).await.unwrap();
+            }
             assert!(
                 manifest()
                     .provision(if name == "A" { "B" } else { "A" }, &pool)
@@ -302,3 +326,12 @@ fn stop_a() {
 
 #[path = "combined.rs"]
 mod combined;
+
+#[path = "placement.rs"]
+mod placement;
+
+#[path = "receipts.rs"]
+mod receipts;
+
+#[path = "isolation.rs"]
+mod isolation;

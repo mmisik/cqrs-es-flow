@@ -1275,194 +1275,9 @@ impl SnapshotRepository for PgSnapshotRepository {
     }
 
     async fn commit(&self, request: CommitRequest<'_>) -> Result<(), SnapshotRepoError> {
-        let expected_head_i64 = i64::try_from(request.expected_head).map_err(|_| {
-            SnapshotRepoError::Storage(Box::new(CorruptStreamError(
-                "expected head exceeded i64".to_owned(),
-            )))
-        })?;
-
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
-        lock_stream(&mut tx, request.aggregate_type, request.aggregate_id)
-            .await
-            .map_err(LockStreamError::into_repo_error)?;
-
-        let (current_head, min_seq): (i64, Option<i64>) =
-            sqlx::query_as(&self.sql.select_head_bounds)
-                .bind(request.aggregate_type)
-                .bind(request.aggregate_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?;
-        validate_stream_bounds(current_head, min_seq)?;
-        if current_head != expected_head_i64 {
-            return Err(SnapshotRepoError::Conflict);
-        }
-
-        let token_rows = if request.expected_tail_from == 0 {
-            sqlx::query(&self.sql.select_all_tokens)
-                .bind(request.aggregate_type)
-                .bind(request.aggregate_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?
-        } else {
-            let expected_tail_from_i64 =
-                i64::try_from(request.expected_tail_from).map_err(|_| {
-                    SnapshotRepoError::Storage(Box::new(CorruptStreamError(
-                        "expected tail_from exceeded i64".to_owned(),
-                    )))
-                })?;
-            if expected_tail_from_i64 < current_head {
-                let boundary_present: Option<i32> =
-                    sqlx::query_scalar(&self.sql.select_exists_at_sequence)
-                        .bind(request.aggregate_type)
-                        .bind(request.aggregate_id)
-                        .bind(expected_tail_from_i64)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .map_err(map_sqlx_error)?;
-                if boundary_present.is_none() {
-                    return Err(SnapshotRepoError::Storage(Box::new(CorruptStreamError(
-                        format!(
-                            "corrupt event stream: missing event at snapshot boundary sequence {}",
-                            request.expected_tail_from
-                        ),
-                    ))));
-                }
-            }
-            sqlx::query(&self.sql.select_tail_tokens)
-                .bind(request.aggregate_type)
-                .bind(request.aggregate_id)
-                .bind(expected_tail_from_i64)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?
-        };
-        let mut token_pairs = Vec::with_capacity(token_rows.len());
-        for row in &token_rows {
-            let seq_i64: i64 = row.try_get("sequence").map_err(map_sqlx_error)?;
-            let seq = usize::try_from(seq_i64).map_err(|_| {
-                SnapshotRepoError::Storage(Box::new(CorruptStreamError(format!(
-                    "event sequence {seq_i64} does not fit usize"
-                ))))
-            })?;
-            let xmin: String = row.try_get("row_xmin").map_err(map_sqlx_error)?;
-            token_pairs.push((seq, xmin));
-        }
-        if compute_tail_token(&token_pairs) != request.expected_tail_token {
-            return Err(SnapshotRepoError::Conflict);
-        }
-
-        if request.verify_loaded_snapshot
-            && let Some(obs) = request.expected_snapshot
-        {
-            let (obs_seq, obs_ver, xmin) = decode_observed_pg_token(obs)?;
-            let still_intact: Option<i32> = sqlx::query_scalar(&self.sql.verify_snapshot)
-                .bind(request.aggregate_type)
-                .bind(request.aggregate_id)
-                .bind(obs_seq)
-                .bind(obs_ver)
-                .bind(xmin)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?;
-            if still_intact.is_none() {
-                return Err(SnapshotRepoError::Conflict);
-            }
-        }
-
-        for event in request.events {
-            let seq_i64 = i64::try_from(event.sequence).map_err(|_| {
-                SnapshotRepoError::Storage(Box::new(CorruptStreamError(
-                    "event sequence exceeded i64".to_owned(),
-                )))
-            })?;
-            let payload_json = serde_json::to_string(&event.payload)
-                .map_err(|err| SnapshotRepoError::Storage(Box::new(err)))?;
-            let metadata_json = serde_json::to_string(&event.metadata)
-                .map_err(|err| SnapshotRepoError::Storage(Box::new(err)))?;
-            let res = sqlx::query(&self.sql.insert_event)
-                .bind(request.aggregate_type)
-                .bind(event.aggregate_id.as_str())
-                .bind(seq_i64)
-                .bind(&event.event_type)
-                .bind(&event.event_version)
-                .bind(payload_json)
-                .bind(metadata_json)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?;
-            if res.rows_affected() != 1 {
-                return Err(SnapshotRepoError::Conflict);
-            }
-        }
-
-        self.trigger_fault(SnapshotFaultPoint::AfterEventInsert)?;
-
-        if let Some(write) = request.new_snapshot {
-            let last_seq_i64 = i64::try_from(write.last_sequence).map_err(|_| {
-                SnapshotRepoError::Storage(Box::new(CorruptStreamError(
-                    "snapshot last_sequence exceeded i64".to_owned(),
-                )))
-            })?;
-            let schema_ver_i64 = i64::from(write.schema_version);
-
-            let encoded_state = encode_pg_snapshot_state(&write.state)
-                .map_err(|err| SnapshotRepoError::Storage(Box::new(err)))?;
-            let rows_affected = match request.expected_snapshot {
-                None => sqlx::query(&self.sql.insert_snapshot)
-                    .bind(request.aggregate_type)
-                    .bind(request.aggregate_id)
-                    .bind(last_seq_i64)
-                    .bind(schema_ver_i64)
-                    .bind(&encoded_state)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_sqlx_error)?
-                    .rows_affected(),
-                Some(obs) => {
-                    let (obs_seq, obs_ver, xmin) = decode_observed_pg_token(obs)?;
-                    sqlx::query(&self.sql.update_snapshot)
-                        .bind(request.aggregate_type)
-                        .bind(request.aggregate_id)
-                        .bind(last_seq_i64)
-                        .bind(schema_ver_i64)
-                        .bind(&encoded_state)
-                        .bind(obs_seq)
-                        .bind(obs_ver)
-                        .bind(xmin)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(map_sqlx_error)?
-                        .rows_affected()
-                }
-            };
-            if rows_affected != 1 {
-                return Err(SnapshotRepoError::Conflict);
-            }
-
-            self.trigger_fault(SnapshotFaultPoint::AfterSnapshotReplace)?;
-        } else if request.discard_invalid_snapshot
-            && let Some(obs) = request.expected_snapshot
-        {
-            let (obs_seq, obs_ver, xmin) = decode_observed_pg_token(obs)?;
-            let rows_affected = sqlx::query(&self.sql.delete_snapshot_if_match)
-                .bind(request.aggregate_type)
-                .bind(request.aggregate_id)
-                .bind(obs_seq)
-                .bind(obs_ver)
-                .bind(xmin)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?
-                .rows_affected();
-            if rows_affected != 1 {
-                return Err(SnapshotRepoError::Conflict);
-            }
-        }
-
-        tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(())
+        self.append_in_transaction(&mut tx, request).await?;
+        tx.commit().await.map_err(map_sqlx_error)
     }
 
     async fn discard_snapshot(
@@ -1608,6 +1423,222 @@ impl SnapshotRepository for PgSnapshotRepository {
 
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(out)
+    }
+}
+
+impl PgSnapshotRepository {
+    /// Append a prepared batch and maintain its snapshot in the caller's
+    /// READ COMMITTED transaction. Roll back the transaction on any error.
+    /// In a message receiver begin a savepoint on the supplied connection,
+    /// then release it on success. The inbox commit remains the outer boundary.
+    pub async fn append_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        request: CommitRequest<'_>,
+    ) -> Result<(), SnapshotRepoError> {
+        let mut end = request.expected_head;
+        for event in request.events {
+            if event.aggregate_type != request.aggregate_type
+                || event.aggregate_id != request.aggregate_id
+                || end.checked_add(1) != u64::try_from(event.sequence).ok()
+            {
+                return Err(SnapshotRepoError::Conflict);
+            }
+            end += 1;
+        }
+        if request
+            .new_snapshot
+            .as_ref()
+            .is_some_and(|write| write.last_sequence != end)
+        {
+            return Err(SnapshotRepoError::Conflict);
+        }
+        let expected_head_i64 = i64::try_from(request.expected_head).map_err(|_| {
+            SnapshotRepoError::Storage(Box::new(CorruptStreamError(
+                "expected head exceeded i64".to_owned(),
+            )))
+        })?;
+
+        lock_stream(tx, request.aggregate_type, request.aggregate_id)
+            .await
+            .map_err(LockStreamError::into_repo_error)?;
+
+        let (current_head, min_seq): (i64, Option<i64>) =
+            sqlx::query_as(&self.sql.select_head_bounds)
+                .bind(request.aggregate_type)
+                .bind(request.aggregate_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
+        validate_stream_bounds(current_head, min_seq)?;
+        if current_head != expected_head_i64 {
+            return Err(SnapshotRepoError::Conflict);
+        }
+
+        let token_rows = if request.expected_tail_from == 0 {
+            sqlx::query(&self.sql.select_all_tokens)
+                .bind(request.aggregate_type)
+                .bind(request.aggregate_id)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?
+        } else {
+            let expected_tail_from_i64 =
+                i64::try_from(request.expected_tail_from).map_err(|_| {
+                    SnapshotRepoError::Storage(Box::new(CorruptStreamError(
+                        "expected tail_from exceeded i64".to_owned(),
+                    )))
+                })?;
+            if expected_tail_from_i64 < current_head {
+                let boundary_present: Option<i32> =
+                    sqlx::query_scalar(&self.sql.select_exists_at_sequence)
+                        .bind(request.aggregate_type)
+                        .bind(request.aggregate_id)
+                        .bind(expected_tail_from_i64)
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(map_sqlx_error)?;
+                if boundary_present.is_none() {
+                    return Err(SnapshotRepoError::Storage(Box::new(CorruptStreamError(
+                        format!(
+                            "corrupt event stream: missing event at snapshot boundary sequence {}",
+                            request.expected_tail_from
+                        ),
+                    ))));
+                }
+            }
+            sqlx::query(&self.sql.select_tail_tokens)
+                .bind(request.aggregate_type)
+                .bind(request.aggregate_id)
+                .bind(expected_tail_from_i64)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?
+        };
+        let mut token_pairs = Vec::with_capacity(token_rows.len());
+        for row in &token_rows {
+            let seq_i64: i64 = row.try_get("sequence").map_err(map_sqlx_error)?;
+            let seq = usize::try_from(seq_i64).map_err(|_| {
+                SnapshotRepoError::Storage(Box::new(CorruptStreamError(format!(
+                    "event sequence {seq_i64} does not fit usize"
+                ))))
+            })?;
+            let xmin: String = row.try_get("row_xmin").map_err(map_sqlx_error)?;
+            token_pairs.push((seq, xmin));
+        }
+        if compute_tail_token(&token_pairs) != request.expected_tail_token {
+            return Err(SnapshotRepoError::Conflict);
+        }
+
+        if request.verify_loaded_snapshot
+            && let Some(obs) = request.expected_snapshot
+        {
+            let (obs_seq, obs_ver, xmin) = decode_observed_pg_token(obs)?;
+            let still_intact: Option<i32> = sqlx::query_scalar(&self.sql.verify_snapshot)
+                .bind(request.aggregate_type)
+                .bind(request.aggregate_id)
+                .bind(obs_seq)
+                .bind(obs_ver)
+                .bind(xmin)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
+            if still_intact.is_none() {
+                return Err(SnapshotRepoError::Conflict);
+            }
+        }
+
+        for event in request.events {
+            let seq_i64 = i64::try_from(event.sequence).map_err(|_| {
+                SnapshotRepoError::Storage(Box::new(CorruptStreamError(
+                    "event sequence exceeded i64".to_owned(),
+                )))
+            })?;
+            let payload_json = serde_json::to_string(&event.payload)
+                .map_err(|err| SnapshotRepoError::Storage(Box::new(err)))?;
+            let metadata_json = serde_json::to_string(&event.metadata)
+                .map_err(|err| SnapshotRepoError::Storage(Box::new(err)))?;
+            let res = sqlx::query(&self.sql.insert_event)
+                .bind(request.aggregate_type)
+                .bind(event.aggregate_id.as_str())
+                .bind(seq_i64)
+                .bind(&event.event_type)
+                .bind(&event.event_version)
+                .bind(payload_json)
+                .bind(metadata_json)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
+            if res.rows_affected() != 1 {
+                return Err(SnapshotRepoError::Conflict);
+            }
+        }
+
+        self.trigger_fault(SnapshotFaultPoint::AfterEventInsert)?;
+
+        if let Some(write) = request.new_snapshot {
+            let last_seq_i64 = i64::try_from(write.last_sequence).map_err(|_| {
+                SnapshotRepoError::Storage(Box::new(CorruptStreamError(
+                    "snapshot last_sequence exceeded i64".to_owned(),
+                )))
+            })?;
+            let schema_ver_i64 = i64::from(write.schema_version);
+
+            let encoded_state = encode_pg_snapshot_state(&write.state)
+                .map_err(|err| SnapshotRepoError::Storage(Box::new(err)))?;
+            let rows_affected = match request.expected_snapshot {
+                None => sqlx::query(&self.sql.insert_snapshot)
+                    .bind(request.aggregate_type)
+                    .bind(request.aggregate_id)
+                    .bind(last_seq_i64)
+                    .bind(schema_ver_i64)
+                    .bind(&encoded_state)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(map_sqlx_error)?
+                    .rows_affected(),
+                Some(obs) => {
+                    let (obs_seq, obs_ver, xmin) = decode_observed_pg_token(obs)?;
+                    sqlx::query(&self.sql.update_snapshot)
+                        .bind(request.aggregate_type)
+                        .bind(request.aggregate_id)
+                        .bind(last_seq_i64)
+                        .bind(schema_ver_i64)
+                        .bind(&encoded_state)
+                        .bind(obs_seq)
+                        .bind(obs_ver)
+                        .bind(xmin)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(map_sqlx_error)?
+                        .rows_affected()
+                }
+            };
+            if rows_affected != 1 {
+                return Err(SnapshotRepoError::Conflict);
+            }
+
+            self.trigger_fault(SnapshotFaultPoint::AfterSnapshotReplace)?;
+        } else if request.discard_invalid_snapshot
+            && let Some(obs) = request.expected_snapshot
+        {
+            let (obs_seq, obs_ver, xmin) = decode_observed_pg_token(obs)?;
+            let rows_affected = sqlx::query(&self.sql.delete_snapshot_if_match)
+                .bind(request.aggregate_type)
+                .bind(request.aggregate_id)
+                .bind(obs_seq)
+                .bind(obs_ver)
+                .bind(xmin)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?
+                .rows_affected();
+            if rows_affected != 1 {
+                return Err(SnapshotRepoError::Conflict);
+            }
+        }
+
+        Ok(())
     }
 }
 

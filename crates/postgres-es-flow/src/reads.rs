@@ -4,6 +4,7 @@
 
 mod lineage;
 pub use lineage::{Issued, LineageToken, advance_generation, current_generation};
+pub(crate) use lineage::{check_endpoint, primary_snapshot};
 
 /// Proof required by a fenced read. Both forms share the request deadline.
 #[derive(Clone, Copy)]
