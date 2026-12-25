@@ -1,4 +1,4 @@
-//! Physical tests are launched by benchmarks/replica.py on disposable servers.
+//! Physical tests are launched by tests/topology/replica.py on disposable servers.
 #![allow(missing_docs, clippy::unwrap_used, clippy::print_stdout)]
 
 mod common;
@@ -114,6 +114,24 @@ async fn same_snapshot_and_all_sources(pool: PgPool) {
     let wrong = router.with_replica(pool).await.unwrap();
     assert!(matches!(
         wrong.ask_relaxed(Counts, FALLBACK, LIMIT).await,
+        Err(ReadError::Endpoint)
+    ));
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn local_reads_refuse_an_unfinished_restore(pool: PgPool) {
+    setup(&pool).await;
+    let router = PgReadRouter::new(pool.clone());
+    let token = command(&pool).await;
+    project(&pool, false).await;
+    project(&pool, true).await;
+    execute(&pool, "CREATE TABLE flow_rebase_rows (id int)").await;
+    assert!(matches!(
+        router.ask_after(Counts, token, LIMIT).await,
+        Err(ReadError::Endpoint)
+    ));
+    assert!(matches!(
+        router.ask(Counts, LIMIT).await,
         Err(ReadError::Endpoint)
     ));
 }
@@ -249,7 +267,7 @@ async fn blocked(router: &PgReadRouter, token: ConsistencyToken, fallback: Fallb
 }
 
 #[tokio::test]
-#[ignore = "physical PostgreSQL pair only, benchmarks/replica.py"]
+#[ignore = "physical PostgreSQL pair only, tests/topology/replica.py"]
 async fn physical() {
     let primary = PgPool::connect(&std::env::var("FLOW_TEST_PRIMARY").unwrap())
         .await

@@ -343,15 +343,20 @@ impl PgReadRouter {
                 if recovery != standby || (system, name, oid) != *expected {
                     return Err(ReadError::Endpoint);
                 }
-            } else if sqlx::query_scalar::<_, bool>("SELECT pg_is_in_recovery()")
-                .fetch_one(&mut *tx)
-                .await?
-            {
-                return Err(ReadError::Endpoint);
             }
             if let Some(fence) = &self.fence {
                 self.authorize().await?;
                 lineage::check_endpoint(&mut tx, fence.generation, standby).await?;
+            } else if sqlx::query_scalar::<_, bool>(
+                "SELECT pg_is_in_recovery() <> $1 OR
+                    CASE WHEN pg_is_in_recovery() THEN to_regclass('flow_rebase_rows') IS NOT NULL
+                         ELSE flow_restore_pending() END",
+            )
+            .bind(standby)
+            .fetch_one(&mut *tx)
+            .await?
+            {
+                return Err(ReadError::Endpoint);
             }
             if let Some(proof) = proof {
                 match proof.verify(&mut tx).await {
