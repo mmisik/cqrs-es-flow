@@ -43,7 +43,9 @@ const TRAP: &str = "CREATE SEQUENCE trap_hits; CREATE FUNCTION crash() RETURNS t
 #[ignore = "benchmarks/shards.py restarts each shard between phases"]
 async fn split_checkout() {
     let phase = std::env::var("FLOW_PHASE").unwrap();
-    let first = phase == "before_source";
+    let first = matches!(phase.as_str(), "before_source" | "seed");
+    let moved = matches!(phase.as_str(), "resume" | "recover");
+    let revision = if moved { 2 } else { 1 };
     let mut stores = BTreeMap::new();
     let mut shards = vec![];
     let mut routes = vec![];
@@ -76,17 +78,17 @@ async fn split_checkout() {
             ),
         );
     }
-    let map = Ownership::new(1, shards, routes).unwrap();
+    let map = Ownership::new(revision, shards, routes).unwrap();
     let (a, b) = (stores["A"].pool().clone(), stores["B"].pool().clone());
     if first {
         map.provision("A", &a).await.unwrap();
         map.provision("B", &b).await.unwrap();
     }
     let router = map.connect(stores, |store| store).await.unwrap();
-    let home = router.group(1, "shop", 1, "late").unwrap();
+    let home = router.group(revision, "shop", 1, "late").unwrap();
     let app = PgApp::install(a.clone()).await.unwrap();
     let offset = match phase.as_str() {
-        "before_source" => 0,
+        "before_source" | "seed" | "traffic" | "resume" | "recover" => 0,
         "after_source" | "before_destination" | "before_ack" => 600,
         _ => 2400,
     };
@@ -98,12 +100,123 @@ async fn split_checkout() {
             orders: Handle::new(app.orders.clone()),
             window: chrono::Duration::minutes(15),
         })
+        .typed_event_handler::<checkout::domain::Order, _>(checkout::projection::OrderSummary)
+        .typed_event_handler::<checkout::domain::Order, _>(checkout::deadline::ExpiryScheduler {
+            expire_after: chrono::Duration::days(1),
+        })
+        .deadline_owner(checkout::deadline::order_expiry_owner(Handle::new(
+            app.orders.clone(),
+        )))
         .starter(SplitStarter)
         .build()
         .unwrap();
     let deliver = || router.dispatch("A", "B", &Billing);
     let retry = "UPDATE flow_outbox SET ready_at=clock_timestamp() WHERE reply IS NULL";
     match phase.as_str() {
+        // Ownership transfer phases run in separate processes on disposable databases.
+        "seed" => {
+            router.install_messages("A").await.unwrap();
+            router.install_messages("B").await.unwrap();
+            let sent = home
+                .send(
+                    |_| Handle::new(app.orders.clone()),
+                    OrderCommand::Place {
+                        order_id: home.id.clone(),
+                        customer: "fixture".into(),
+                        total_cents: 500,
+                    },
+                    uuid::Uuid::from_u128(42),
+                )
+                .await
+                .unwrap();
+            println!("RECEIPT {}", router.token(&sent).await.unwrap().unwrap());
+            worker.run_once().await.unwrap();
+            assert!(deliver().await.unwrap());
+            // Lost acknowledgement. The billing effect has already committed.
+            sql(
+                &a,
+                "UPDATE flow_outbox SET reply=NULL,ready_at=clock_timestamp();
+               INSERT INTO events VALUES ('Private','gshop/1/remove',1,'Secret','1','{}','{}')",
+            )
+            .await;
+        }
+        "traffic" => {
+            sql(
+                &a,
+                "BEGIN; DELETE FROM events WHERE aggregate_type='Private';
+                 SELECT * FROM flow_erase_aggregate('Private','gshop/1/remove'); COMMIT",
+            )
+            .await;
+            place(&app, "new", 600).await;
+            worker.run_once().await.unwrap();
+            assert_eq!(
+                count(&a, "SELECT count(*) FROM flow_outbox WHERE reply IS NULL").await,
+                2
+            );
+            // The late order polls on a timer. Arm an additional wake hint for a
+            // new event on the other stream, after its reservation is visible.
+            sql(&a,"INSERT INTO flow_waits(instance_id,kind,aggregate_type,aggregate_id,transition,after_snapshot)
+                SELECT instance_id,'hint','Order','gshop/1/new',s.transitions,pg_current_snapshot()
+                FROM flow_outbox o JOIN flow_sagas s ON s.id=o.instance_id
+                WHERE message->'command'->>'source'='gshop/1/late';
+                UPDATE flow_sagas SET run_at=now()+interval '1 hour' WHERE id IN (SELECT instance_id FROM flow_waits)").await;
+        }
+        "resume" | "recover" => {
+            assert!(router.group(1, "shop", 1, "late").is_err());
+            let old: ShardToken = std::env::var("FLOW_RECEIPT").unwrap().parse().unwrap();
+            assert!(router.validate(&old).is_err());
+            if phase == "resume" {
+                assert_eq!(count(&a,"SELECT count(*) FROM flow_waits w JOIN flow_log l USING(aggregate_type,aggregate_id)
+                    WHERE pg_visible_in_snapshot(l.tx,w.after_snapshot)").await,2);
+                assert_eq!(count(&a,"SELECT count(*) FROM flow_deadlines WHERE status='scheduled' AND generation=1").await,2);
+                assert_eq!(count(&a, "SELECT count(*) FROM order_summary").await, 0);
+                assert!(deliver().await.unwrap());
+            } else {
+                while deliver().await.unwrap() {}
+                clock.advance(Duration::from_secs(10));
+                worker.run_once().await.unwrap();
+                assert_eq!(count(&a, "SELECT count(*) FROM flow_waits").await, 0);
+                assert_eq!(
+                    count(
+                        &a,
+                        "SELECT count(*) FROM flow_deadlines WHERE status='cancelled'"
+                    )
+                    .await,
+                    2
+                );
+                assert_eq!(
+                    count(
+                        &a,
+                        "SELECT count(*) FROM flow_sagas WHERE status='completed'"
+                    )
+                    .await,
+                    2
+                );
+                assert_eq!(
+                    count(
+                        &a,
+                        "SELECT count(*) FROM order_summary WHERE status='confirmed'"
+                    )
+                    .await,
+                    2
+                );
+                assert_eq!(
+                    count(
+                        &a,
+                        "SELECT count(*) FROM events WHERE sequence=3 AND event_type='Confirmed'"
+                    )
+                    .await,
+                    2
+                );
+                assert_eq!(count(&a, "SELECT count(*) FROM events").await, 6);
+                assert_eq!(count(&a, "SELECT count(*) FROM flow_log").await, 6);
+                assert_eq!(
+                    count(&b, "SELECT count(*) FROM events WHERE event_type='Charged'").await,
+                    2
+                );
+                assert_eq!(count(&b, "SELECT count(*) FROM flow_inbox").await, 2);
+            }
+        }
         "before_source" => {
             router.install_messages("A").await.unwrap();
             router.install_messages("B").await.unwrap();
