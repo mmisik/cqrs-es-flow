@@ -409,7 +409,7 @@ impl<'a, T, V: CombinedView> Combined<'a, T, V> {
             let required = self.resolve(targets).await?;
             loop {
                 let mut ready = true;
-                for ((shard, _), target) in &required {
+                for (shard, target) in &required {
                     let Progress {
                         cursor,
                         parked,

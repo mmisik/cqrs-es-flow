@@ -9,7 +9,9 @@ use std::{
 };
 use tokio::time::{Instant, sleep, timeout_at};
 
-type Required = BTreeMap<(String, i64), LogPosition>;
+// Each validated source has one log and one import cursor, even when
+// different owners on that source have different placement generations.
+type Required = BTreeMap<String, LogPosition>;
 type Keys<'a> = BTreeSet<(&'static str, &'a str)>;
 type Inputs<'a> = BTreeMap<(&'static str, &'a str), Progress>;
 
@@ -59,8 +61,9 @@ impl<T, V: CombinedView> Combined<'_, T, V> {
                 }
             };
             self.router.validate(&token)?;
-            let key = (token.shard().to_owned(), token.generation());
-            let high = required.entry(key).or_insert(LogPosition::START);
+            let high = required
+                .entry(token.shard().to_owned())
+                .or_insert(LogPosition::START);
             *high = (*high).max(token.local().position());
         }
         Ok(required)
@@ -115,7 +118,7 @@ impl<T, V: CombinedView> Combined<'_, T, V> {
             for row in rows {
                 self.identity(row.shard)?;
                 keys.insert((row.projection, row.shard));
-                for (shard, _) in required.keys() {
+                for shard in required.keys() {
                     keys.insert((row.projection, shard.as_str()));
                 }
             }
@@ -213,8 +216,8 @@ fn covered(inputs: &Inputs<'_>, required: &Required, primary: bool) -> Result<bo
     for ((_, shard), progress) in inputs {
         if progress.rebuilding
             || required
-                .iter()
-                .any(|((source, _), target)| source == shard && progress.cursor < *target)
+                .get(*shard)
+                .is_some_and(|target| progress.cursor < *target)
         {
             if primary && progress.parked {
                 return Err(CombinedError::Parked((*shard).into()));
