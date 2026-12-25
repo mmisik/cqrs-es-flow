@@ -58,6 +58,7 @@ mod queue;
 pub mod reads;
 mod restore;
 mod schema;
+pub mod shards;
 #[cfg(feature = "snapshot")]
 pub mod snapshot;
 mod store;

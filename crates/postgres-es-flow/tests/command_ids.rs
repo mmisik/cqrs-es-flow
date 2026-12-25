@@ -336,3 +336,7 @@ async fn every_delivery_of_a_rescheduled_deadline_commits_its_command(pool: PgPo
     let d = rt.store().deadline(id).await.unwrap().unwrap();
     assert_eq!((d.generation, d.round), (1, 2));
 }
+
+#[cfg(feature = "snapshot")]
+#[path = "command_ids/shards.rs"]
+mod shards;
