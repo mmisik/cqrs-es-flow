@@ -11,9 +11,10 @@ use postgres_es::{PostgresCqrs, PostgresEventRepository, postgres_cqrs};
 use postgres_es_flow::{CaptureOptions, PgFlowStore, PgFlowStoreOptions, install_capture, migrate};
 use sqlx::PgPool;
 
-use crate::app::{Settings, configure};
+use crate::app::{Settings, register};
 use crate::domain::{Order, Payment};
 use crate::projection::{GetOrderSummary, OrderSummary, OrderSummaryReader};
+use crate::workflow::CheckoutWorkflow;
 
 /// Everything needed to run the example on Postgres.
 pub struct PgApp {
@@ -48,12 +49,18 @@ impl PgApp {
         migrate(&pool).await?;
         install_capture(&pool, "events", CaptureOptions::default()).await?;
 
-        Ok(Self {
+        Ok(Self::from_store(PgFlowStore::with_options(pool, options)))
+    }
+
+    /// Build command handles from the verified store supplied by the shard router.
+    pub fn from_store(store: PgFlowStore) -> Self {
+        let pool = store.pool().clone();
+        Self {
             orders: Arc::new(postgres_cqrs(pool.clone(), vec![], ())),
             payments: Arc::new(postgres_cqrs(pool.clone(), vec![], ())),
-            store: PgFlowStore::with_options(pool.clone(), options),
+            store,
             pool,
-        })
+        }
     }
 
     /// The read side of the order summary. [`QueryHandle::ask_after`] with the `Sent` of a command
@@ -65,12 +72,32 @@ impl PgApp {
 
     /// A worker builder with everything registered. Adjust it (clock, config) and `build()`.
     pub fn worker(&self, settings: Settings) -> WorkerBuilder {
-        configure(
-            Worker::builder(self.store.clone()),
-            Handle::new(self.orders.clone()),
+        self.build_worker(settings, false)
+    }
+
+    /// For fixed group placement, send Payment commands to the scoped Order ID.
+    pub fn shard_worker(&self, settings: Settings) -> WorkerBuilder {
+        self.build_worker(settings, true)
+    }
+
+    fn build_worker(&self, settings: Settings, scoped: bool) -> WorkerBuilder {
+        let orders = Handle::new(self.orders.clone());
+        let workflow = CheckoutWorkflow::new(
+            orders.clone(),
             Arc::new(PersistedEventStore::<_, Payment>::new_event_store(
                 PostgresEventRepository::new(self.pool.clone()),
             )),
+            settings.payment_window,
+            settings.poll_every,
+        );
+        register(
+            Worker::builder(self.store.clone()),
+            orders,
+            if scoped {
+                workflow.scoped_payments()
+            } else {
+                workflow
+            },
             settings,
         )
         // The projection only makes sense on Postgres, so it is not part of `configure`.

@@ -51,13 +51,23 @@ pub fn configure(
     payments: Arc<dyn PaymentStatus>,
     settings: Settings,
 ) -> WorkerBuilder {
+    let workflow = CheckoutWorkflow::new(
+        orders.clone(),
+        payments,
+        settings.payment_window,
+        settings.poll_every,
+    );
+    register(builder, orders, workflow, settings)
+}
+
+pub(crate) fn register(
+    builder: WorkerBuilder,
+    orders: Handle<Order>,
+    workflow: CheckoutWorkflow,
+    settings: Settings,
+) -> WorkerBuilder {
     builder
-        .workflow(CheckoutWorkflow::new(
-            orders.clone(),
-            payments,
-            settings.payment_window,
-            settings.poll_every,
-        ))
+        .workflow(workflow)
         .starter(CheckoutStarter)
         .typed_event_handler::<Order, _>(ExpiryScheduler {
             expire_after: settings.expire_after,

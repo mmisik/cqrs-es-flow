@@ -23,6 +23,8 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+postgres-es-flow = { workspace = true, features = ["snapshot"] }
+cqrs-es-flow-snapshot.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

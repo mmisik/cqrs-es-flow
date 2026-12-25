@@ -75,6 +75,7 @@ where
 /// store, so this type needs no generics and no port trait, and the same workflow runs on
 /// Postgres in production and in memory in tests.
 pub struct CheckoutWorkflow {
+    scoped_payments: bool,
     orders: Handle<Order>,
     payments: std::sync::Arc<dyn PaymentStatus>,
     payment_window: Duration,
@@ -91,11 +92,19 @@ impl CheckoutWorkflow {
         poll_every: std::time::Duration,
     ) -> Self {
         Self {
+            scoped_payments: false,
             orders,
             payments,
             payment_window,
             poll_every,
         }
+    }
+
+    /// Keep a routed order's exact owner, generation and local key. Aggregate
+    /// type already distinguishes the payment from the order.
+    pub fn scoped_payments(mut self) -> Self {
+        self.scoped_payments = true;
+        self
     }
 }
 
@@ -110,6 +119,8 @@ pub struct Reserve {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AwaitPayment {
     order_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payment_key: Option<String>,
     /// When the customer's window closes (fixed when the stock was reserved).
     closes_at: DateTime<Utc>,
 }
@@ -162,9 +173,18 @@ impl State<CheckoutWorkflow> for Reserve {
 
         // Check immediately to catch a payment captured before this step ran.
         Ok(Next::go(AwaitPayment {
+            payment_key: workflow.scoped_payments.then(|| self.order_id.clone()),
             order_id: self.order_id,
             closes_at: ctx.now() + workflow.payment_window,
         }))
+    }
+}
+
+impl AwaitPayment {
+    fn payment(&self) -> String {
+        self.payment_key
+            .clone()
+            .unwrap_or_else(|| payment_id(&self.order_id))
     }
 }
 
@@ -177,7 +197,7 @@ impl State<CheckoutWorkflow> for AwaitPayment {
     /// The hint: a settled payment makes the next look happen now rather than at the end of the
     /// interval. Only a hint; the look does not depend on having seen the event.
     fn wake_on(&self) -> Option<AwaitSpec> {
-        Some(AwaitSpec::on::<Payment>(payment_id(&self.order_id)).events(["Captured", "Declined"]))
+        Some(AwaitSpec::on::<Payment>(self.payment()).events(["Captured", "Declined"]))
     }
 
     async fn step(
@@ -186,10 +206,7 @@ impl State<CheckoutWorkflow> for AwaitPayment {
         ctx: &StepCtx,
         _wake: Ticked,
     ) -> Result<Next<checkout::AwaitPaymentNext>, StepError> {
-        let outcome = workflow
-            .payments
-            .outcome(&payment_id(&self.order_id))
-            .await?;
+        let outcome = workflow.payments.outcome(&self.payment()).await?;
         let order_id = self.order_id.clone();
         Ok(match outcome {
             Some(PaymentOutcome::Captured { .. }) => Next::go(Confirm { order_id }),
@@ -320,6 +337,7 @@ mod tests {
     fn awaiting(test: &WorkflowTest<CheckoutWorkflow>, minutes: i64) -> Checkout {
         Checkout::AwaitPayment(AwaitPayment {
             order_id: "o-1".into(),
+            payment_key: None,
             closes_at: test.clock().now() + Duration::minutes(minutes),
         })
     }

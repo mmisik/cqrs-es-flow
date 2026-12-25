@@ -1,0 +1,59 @@
+{
+  "command": {
+    "version": 1,
+    "id": "cd7c5282-8ffb-56ba-9c15-d54f358b9644",
+    "instance": "00000000-0000-0000-0000-00000000002a",
+    "workflow": "split_checkout",
+    "step": "Charge",
+    "transition": 1,
+    "origin": "A",
+    "destination": "B",
+    "origin_history": [
+      11,
+      "flow"
+    ],
+    "destination_history": [
+      22,
+      "flow"
+    ],
+    "command": {
+      "source": "gshop/1/example",
+      "target": "gbilling/1/example",
+      "kind": "charge.v1",
+      "payload": 500,
+      "expires_at": "2030-01-01T00:00:00Z",
+      "cause": null
+    }
+  },
+  "reply": {
+    "origin": "A",
+    "id": "cd7c5282-8ffb-56ba-9c15-d54f358b9644",
+    "reply": "Applied"
+  },
+  "compensation": {
+    "version": 1,
+    "id": "ec553ed8-2301-5ccd-9aa0-66d82e686f0b",
+    "instance": "00000000-0000-0000-0000-00000000002a",
+    "workflow": "split_checkout",
+    "step": "Reconcile",
+    "transition": 4,
+    "origin": "A",
+    "destination": "B",
+    "origin_history": [
+      11,
+      "flow"
+    ],
+    "destination_history": [
+      22,
+      "flow"
+    ],
+    "command": {
+      "source": "gshop/1/example",
+      "target": "gbilling/1/example",
+      "kind": "refund.v1",
+      "payload": 500,
+      "expires_at": null,
+      "cause": "cd7c5282-8ffb-56ba-9c15-d54f358b9644"
+    }
+  }
+}

@@ -18,6 +18,9 @@ use postgres_es_flow::PgFlowStoreOptions;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
+#[path = "postgres/local.rs"]
+mod local;
+
 async fn app(pool: PgPool) -> (PgApp, Worker, ManualClock) {
     app_with(pool, Settings::default()).await
 }
