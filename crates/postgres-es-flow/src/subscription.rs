@@ -367,7 +367,7 @@ pub(crate) async fn begin(
     let pool = &store.pool;
 
     let state_sql = format!("SELECT {STATE_COLUMNS} FROM flow_checkpoints WHERE name = $1");
-    let mut conn = pool.acquire().await.map_err(FlowError::storage)?;
+    let mut conn = store.worker_connection().await?;
     let mut row = sqlx::query(&state_sql)
         .bind(name)
         .bind(clock)
@@ -495,7 +495,7 @@ async fn anything_readable(store: &PgFlowStore) -> Result<bool, FlowError> {
     if names.is_empty() {
         return Ok(false);
     }
-    let mut conn = store.pool.acquire().await.map_err(FlowError::storage)?;
+    let mut conn = store.worker_connection().await?;
     // Qualified ORDER BY: a bare `tx` would bind to the `tx::text` output column.
     let lowest = sqlx::query(
         "SELECT c.tx::text AS tx, c.position

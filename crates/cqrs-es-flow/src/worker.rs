@@ -44,8 +44,12 @@ pub mod metric {
     pub const SUBSCRIPTION_STALE_FAILURES: &str = "flow_subscription_stale_failures_total";
     /// Gauge: 1 when a subscription is parked, labels `subscription`.
     pub const SUBSCRIPTION_PARKED: &str = "flow_subscription_parked";
-    /// Gauge: events between a subscription's checkpoint and the log head, labels `subscription`.
+    /// Gauge: full batch size or zero on a short/idle read. A backlog hint, not a row count.
     pub const SUBSCRIPTION_LAG: &str = "flow_subscription_lag";
+    /// Gauge: handler calls in progress, by `subscription`.
+    pub const HANDLER_ACTIVE: &str = "flow_handler_active";
+    /// Histogram: per-event handler seconds including failed calls, by `subscription`.
+    pub const HANDLER_DURATION: &str = "flow_handler_duration_seconds";
     /// Counts workflow steps by `saga`, `step`, and `outcome` (advanced|completed|failed|retry).
     pub const STEPS: &str = "flow_saga_steps_total";
     /// Records workflow step duration in seconds by `saga` and `step`.

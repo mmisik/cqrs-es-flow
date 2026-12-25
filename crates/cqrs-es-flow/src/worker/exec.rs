@@ -44,6 +44,32 @@ struct Subscription {
     handler: Option<Arc<dyn DynEventHandler>>,
 }
 
+// Balance the gauge even when the enclosing batch future is cancelled.
+struct HandlerCall {
+    active: metrics::Gauge,
+    duration: metrics::Histogram,
+    start: tokio::time::Instant,
+}
+
+impl HandlerCall {
+    fn start(name: &'static str) -> Self {
+        let active = metrics::gauge!(metric::HANDLER_ACTIVE, "subscription" => name);
+        active.increment(1.0);
+        Self {
+            active,
+            duration: metrics::histogram!(metric::HANDLER_DURATION, "subscription" => name),
+            start: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for HandlerCall {
+    fn drop(&mut self) {
+        self.active.decrement(1.0);
+        self.duration.record(self.start.elapsed().as_secs_f64());
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum BatchKind {
     /// Nothing after the checkpoint.
@@ -642,6 +668,7 @@ impl Worker {
                     }
                     let mut flow_tx = crate::tx::FlowTx::new(&mut *tx)
                         .with_event_correlation(correlation_id.map(str::to_owned));
+                    let _measurement = HandlerCall::start(sub.name);
                     let call = guarded(
                         cfg.handler_timeout,
                         handler.handle(&mut flow_tx, event).instrument(span),

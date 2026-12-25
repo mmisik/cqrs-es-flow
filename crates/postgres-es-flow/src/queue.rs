@@ -19,7 +19,7 @@ use cqrs_es_flow::store::{
 use cqrs_es_flow::workflow::{AwaitSpec, Wake};
 use serde_json::{Value, json};
 use sqlx::postgres::PgRow;
-use sqlx::{PgConnection, Row};
+use sqlx::{Connection, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::store::PgFlowStore;
@@ -222,7 +222,8 @@ pub(crate) async fn claim_due(
         return Ok(Vec::new());
     }
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut tx = store.pool.begin().await.map_err(storage)?;
+    let mut conn = store.worker_connection().await?;
+    let mut tx = conn.begin().await.map_err(storage)?;
     // The same gate as `begin_subscription`'s: no step or delivery runs on a logically restored
     // database until its ids are rebased (a step would act on pre-rebase state, with side
     // effects outside the database).

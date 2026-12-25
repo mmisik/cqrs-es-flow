@@ -47,6 +47,7 @@
 struct ReadmeDoctests;
 
 mod control;
+mod diagnostics;
 mod forget;
 pub mod install;
 mod log;
@@ -68,6 +69,7 @@ mod matcher_start_tests;
 #[cfg(test)]
 mod tests;
 
+pub use diagnostics::WorkerProgress;
 pub use forget::{
     AggregateErasure, InstanceErasure, erase_aggregate, erase_event_metadata, erase_instance,
     forget_aggregate, tombstone_aggregate,
