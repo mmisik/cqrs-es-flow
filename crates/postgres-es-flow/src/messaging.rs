@@ -1,5 +1,6 @@
-//! Opt-in transactional integration messaging. Install [`SCHEMA`] separately from
-//! [`crate::migrate`]. The application owns retention and erasure of these tables.
+//! Opt-in transactional integration messaging. Call [`migrate`] separately from
+//! [`crate::migrate`], or [`migrate_outbox`] for a publisher that only stages messages.
+//! The application owns retention and erasure of these tables.
 //! Stage on [`crate::PgTx`] inside a subscription, or use [`PgOutbox`] on another caller-owned
 //! transaction. Never hold that transaction open while publishing to the broker.
 
@@ -15,8 +16,11 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Integration tables and ready index. Apply once with your service migrations.
-pub const SCHEMA: &str = include_str!("messaging.sql");
+mod migrations;
+pub use migrations::{
+    OUTBOX_SCHEMA, SCHEMA, migrate, migrate_inbox, migrate_outbox, migrate_violations,
+    verify_outbox,
+};
 
 /// Relay and inbox for an application's messaging database.
 #[derive(Clone, Debug)]

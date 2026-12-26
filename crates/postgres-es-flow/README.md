@@ -14,7 +14,45 @@ data says *saga*, so existing databases and dashboards need no migration.
 
 ## Optional integration messaging
 
-Apply [`messaging::SCHEMA`](src/messaging.sql) in your application's migrations.
+Run `postgres_es_flow::messaging::migrate(&pool).await?` to install all messaging
+tables. If a service uses only some features, choose the corresponding calls.
+
+| Call in `postgres_es_flow::messaging` | Installs |
+|---|---|
+| `migrate_outbox(&pool)` | Outbox and ready index for staging and relay |
+| `migrate_violations(&pool)` | Records for `#[outbox(malformed = record)]` |
+| `migrate_inbox(&pool)` | Inbox and delivery receipts |
+
+Each call accepts a pool or a mutable SQLx transaction. For example, a publisher
+can create the outbox before an application view that reads it, in the same
+transaction as its own schema changes.
+
+```rust,no_run
+# async fn provision(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+use postgres_es_flow::messaging;
+
+let mut tx = pool.begin().await?;
+messaging::migrate_outbox(&mut tx).await?;
+// Create dependent application views here.
+tx.commit().await?;
+
+let mut conn = pool.acquire().await?;
+messaging::verify_outbox(&mut conn).await?;
+# Ok(())
+# }
+```
+
+The installers share the core advisory lock and record each component's versions
+and checksums in `flow_messaging_migrations`. Repeated calls skip applied scripts.
+You can add components later. A failed call rolls back its changes.
+`verify_outbox` checks the outbox history, required columns, keys and ready index
+without writing. Core `migrate` and `verify` remain independent.
+
+To adopt tables created from the current `messaging::SCHEMA`, remove the copied
+DDL from future provisioning and run the matching installer. It checks the
+existing tables and preserves their rows. External tools can still use
+`messaging::SCHEMA` or `messaging::OUTBOX_SCHEMA` directly without a ledger.
+
 Use `Outbox::stage` on `PgTx` in a subscription or `PgOutbox(&mut tx)` in a SQLx
 transaction. `PgMessaging(pool)` supplies the relay and inbox for any transport.
 The [JetStream example](../nats-es-flow/README.md) shows both ends.
@@ -29,8 +67,8 @@ tables before using this version. `CREATE TABLE IF NOT EXISTS` cannot upgrade th
 violation key. Replaying previously exported facts under the new scheme produces new
 IDs, so preserve existing checkpoints and reconcile any pending publications first.
 
-The application owns these tables. Core migration, verification, erasure, pruning,
-and shard transfer do not manage them. Outbox bodies contain the complete public JSON.
+The application owns retention and erasure. Core pruning and shard transfer do
+not manage these tables. Outbox bodies contain the complete public JSON.
 `flow_integration_violations` lists events skipped by `#[outbox(malformed = record)]`,
 including their aggregate IDs but no payload.
 Keep unpublished rows until confirmed and keep deduplication records for the entire replay

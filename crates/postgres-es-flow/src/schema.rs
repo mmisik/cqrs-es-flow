@@ -62,7 +62,7 @@ fn storage(err: sqlx::Error) -> FlowError {
 }
 
 /// Takes the migration lock for the rest of the transaction.
-async fn lock(conn: &mut PgConnection) -> Result<(), FlowError> {
+pub(crate) async fn lock(conn: &mut PgConnection) -> Result<(), FlowError> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(MIGRATE_LOCK_KEY)
         .execute(&mut *conn)

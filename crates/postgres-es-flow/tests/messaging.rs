@@ -8,7 +8,7 @@ use cqrs_es_flow::{
 };
 use postgres_es_flow::{
     PgTx,
-    messaging::{PgMessaging, PgOutbox, SCHEMA},
+    messaging::{self, PgMessaging, PgOutbox},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
@@ -50,7 +50,7 @@ impl Translate {
 async fn generated_subscription_stages_typed_payload_once(pool: PgPool) {
     postgres_es_flow::migrate(&pool).await.unwrap();
     common::setup(&pool).await;
-    sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+    messaging::migrate(&pool).await.unwrap();
     common::append(&pool, "Order", "o1", 1, None).await.unwrap();
     common::append(&pool, "Other", "o2", 1, None).await.unwrap();
     let worker = Worker::builder(common::store(&pool))
@@ -186,7 +186,7 @@ impl tracing::Subscriber for Trace {
 async fn malformed_events_are_recorded_once_and_skipped(pool: PgPool) {
     postgres_es_flow::migrate(&pool).await.unwrap();
     common::setup(&pool).await;
-    sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+    messaging::migrate(&pool).await.unwrap();
     let appended = |n: serde_json::Value| serde_json::json!({"Appended": {"n": n}});
     insert(&pool, "a", "Appended", appended(1.into())).await;
     insert(
@@ -257,7 +257,7 @@ async fn malformed_events_are_recorded_once_and_skipped(pool: PgPool) {
 async fn outages_and_the_default_policy_still_park(pool: PgPool) {
     postgres_es_flow::migrate(&pool).await.unwrap();
     common::setup(&pool).await;
-    sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+    messaging::migrate(&pool).await.unwrap();
     insert(&pool, "a", "Appended", serde_json::json!("malformed")).await;
     for (worker, name) in [
         (once(&pool, Outage), Outage::NAME),
@@ -298,7 +298,7 @@ async fn count(pool: &PgPool, table: &str) -> i64 {
 async fn subscription_relay_and_fencing(pool: PgPool) {
     postgres_es_flow::migrate(&pool).await.unwrap();
     common::setup(&pool).await;
-    sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+    messaging::migrate(&pool).await.unwrap();
     common::append(&pool, "Order", "o1", 1, None).await.unwrap();
     let worker = Worker::builder(common::store(&pool))
         .event_handler(Facts)
@@ -398,7 +398,7 @@ impl Publisher for Sent {
 async fn custom_format_is_staged_replayed_and_relayed_unchanged(pool: PgPool) {
     postgres_es_flow::migrate(&pool).await.unwrap();
     common::setup(&pool).await;
-    sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+    messaging::migrate(&pool).await.unwrap();
     common::append(&pool, "Order", "o1", 2, None).await.unwrap();
     let mut staged: Vec<(Uuid, Vec<u8>)> = Vec::new();
     for replay in [false, true] {
@@ -462,7 +462,7 @@ async fn custom_format_is_staged_replayed_and_relayed_unchanged(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn validates_before_and_after_staging(pool: PgPool) {
-    sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+    messaging::migrate(&pool).await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     let mut message = Envelope::new("sales", Uuid::new_v4(), "key", &Added(1)).unwrap();
     PgOutbox(&mut tx).stage(&Contracts, &message).await.unwrap();
@@ -551,7 +551,7 @@ async fn aborted_transaction_cannot_ack(pool: PgPool) {
         }
     }
 
-    sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+    messaging::migrate(&pool).await.unwrap();
     let store = PgMessaging(pool.clone());
     let msg = Envelope::new("sales", Uuid::new_v4(), "key", &Added(1)).unwrap();
     let result = consume_one(&store, "one", &Aborted, packet(&msg)).await;
@@ -563,7 +563,7 @@ async fn aborted_transaction_cannot_ack(pool: PgPool) {
 #[sqlx::test(migrations = false)]
 async fn rollback_lost_ack_alias_collision_and_concurrent_redelivery(pool: PgPool) {
     use Disposition::*;
-    sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+    messaging::migrate(&pool).await.unwrap();
     sqlx::query("CREATE TABLE effects(n bigint)")
         .execute(&pool)
         .await
@@ -624,7 +624,7 @@ async fn rollback_lost_ack_alias_collision_and_concurrent_redelivery(pool: PgPoo
 async fn recreated_stream_publishes_again_but_replay_is_idempotent(pool: PgPool) {
     postgres_es_flow::migrate(&pool).await.unwrap();
     common::setup(&pool).await;
-    sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+    messaging::migrate(&pool).await.unwrap();
     let relay = PgMessaging(pool.clone());
     let mut ids = std::collections::HashSet::new();
     for (round, n) in [1, 1, 2].into_iter().enumerate() {

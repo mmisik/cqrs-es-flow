@@ -13,7 +13,8 @@ with explicit acknowledgements. Choose persistence, replicas and retention appro
 for the service. Provision credentials and subject permissions outside the handlers.
 A producer's self-reported `source` field alone cannot authenticate a message.
 
-Apply `postgres_es_flow::messaging::SCHEMA` once in each participating database.
+Run `postgres_es_flow::messaging::migrate(&pool).await?` in each participating
+database, or install just the [components the service uses](../postgres-es-flow/README.md#optional-integration-messaging).
 Register `OrderFacts` with the usual `Worker::builder(...).event_handler(OrderFacts)`.
 Keep the subscription name and the inbox consumer name stable across deploys.
 

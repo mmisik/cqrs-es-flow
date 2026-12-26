@@ -10,6 +10,9 @@ The workspace libraries share a version and are released together.
 
 ### Added
 
+* `postgres_es_flow::messaging` now migrates the outbox, inbox and violation
+  records together or individually. Services can adopt existing tables in
+  their own transaction and check the outbox with `verify_outbox`.
 * [Transactional messaging](crates/nats-es-flow/README.md) adds broker-independent
   inbox, outbox and delivery traits, `Message` and `MessageRegistry` derives,
   `#[outbox]` and `#[inbox]` handlers, optional Postgres tables and a JetStream
