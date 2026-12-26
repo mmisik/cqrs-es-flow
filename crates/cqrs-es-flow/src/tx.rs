@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::deadline::{Deadline, DeadlineKey, RawDeadlineKey, ScheduledDeadline};
 use crate::error::FlowError;
+use crate::messaging::{Envelope, Outbox, Registry, Violation};
 use crate::workflow::{Start, Workflow, WorkflowState};
 
 /// Request to create a workflow instance. Idempotent by `id`.
@@ -116,6 +117,35 @@ pub trait TxOps: Send + Any {
     /// Cancels a pending deadline. Returns `false` if there was nothing pending.
     fn cancel_deadline(&mut self, key: RawDeadlineKey) -> BoxFuture<'_, Result<bool, FlowError>>;
 
+    /// Stage an integration message in this checkpoint transaction, as described by
+    /// [`Outbox::stage`]. Stores with no transactional outbox fail the subscription instead of
+    /// losing a publication.
+    fn stage_message<'a>(
+        &'a mut self,
+        _registry: &'a dyn Registry,
+        _message: &'a Envelope,
+    ) -> BoxFuture<'a, Result<(), FlowError>> {
+        Box::pin(async {
+            Err(FlowError::Invalid(
+                "store has no transactional outbox".into(),
+            ))
+        })
+    }
+
+    /// Record an event that `#[outbox(malformed = record)]` skips, in this checkpoint
+    /// transaction. Recording the same event again must change nothing. Stores without a place
+    /// for it fail the subscription instead of losing the event silently.
+    fn record_violation<'a>(
+        &'a mut self,
+        _violation: &'a Violation<'a>,
+    ) -> BoxFuture<'a, Result<(), FlowError>> {
+        Box::pin(async {
+            Err(FlowError::Invalid(
+                "store cannot record malformed events".into(),
+            ))
+        })
+    }
+
     /// For [`FlowTx::backend`] downcasts.
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
@@ -126,6 +156,16 @@ pub struct FlowTx<'a> {
     /// Set by the worker: the triggering event's correlation id, read under the configured
     /// key. `None` outside the worker, where a start keeps what it was built with.
     event_correlation: Option<Option<String>>,
+}
+
+impl Outbox for FlowTx<'_> {
+    async fn stage(
+        &mut self,
+        registry: &impl Registry,
+        message: &Envelope,
+    ) -> Result<(), FlowError> {
+        self.ops.stage_message(registry, message).await
+    }
 }
 
 impl std::fmt::Debug for FlowTx<'_> {
@@ -141,6 +181,13 @@ impl<'a> FlowTx<'a> {
             ops,
             event_correlation: None,
         }
+    }
+
+    pub(crate) async fn record_violation(
+        &mut self,
+        violation: &Violation<'_>,
+    ) -> Result<(), FlowError> {
+        self.ops.record_violation(violation).await
     }
 
     /// Records the triggering event's correlation id (read under the worker's configured key)

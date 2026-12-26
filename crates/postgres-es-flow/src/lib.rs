@@ -52,6 +52,7 @@ mod forget;
 mod generation;
 pub mod install;
 mod log;
+pub mod messaging;
 mod partition;
 mod prune;
 mod query;
@@ -81,7 +82,9 @@ pub use forget::{
 pub use generation::ProjectionSnapshot;
 pub use install::{CaptureOptions, install_capture};
 pub use partition::partition_v1;
-pub use prune::{PruneOptions, PruneReport, prune, prune_in_transaction};
+pub use prune::{
+    PruneOptions, PrunePreview, PruneReport, preview_prune, prune, prune_in_transaction,
+};
 pub use query::DiagnosticScan;
 
 /// Scan diagnostics under a caller-owned transaction snapshot.

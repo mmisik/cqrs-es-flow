@@ -496,11 +496,11 @@ async fn hash_layout_checks_capture_backfill_and_leaf_drift(pool: PgPool) {
 async fn log_partition_candidates_lose_a_global_key(pool: PgPool) {
     // Use real column types. Preserve whichever unique key PostgreSQL allows.
     pool.execute(
-        "CREATE TABLE by_position (LIKE flow_log) PARTITION BY RANGE(position);
+        "CREATE TABLE by_position (LIKE flow_log INCLUDING DEFAULTS) PARTITION BY RANGE(position);
         ALTER TABLE by_position ADD PRIMARY KEY(position);
         CREATE TABLE early PARTITION OF by_position FOR VALUES FROM (0) TO (100);
         CREATE TABLE late PARTITION OF by_position FOR VALUES FROM (100) TO (200);
-        CREATE TABLE by_stream (LIKE flow_log) PARTITION BY HASH(aggregate_type,aggregate_id);
+        CREATE TABLE by_stream (LIKE flow_log INCLUDING DEFAULTS) PARTITION BY HASH(aggregate_type,aggregate_id);
         ALTER TABLE by_stream ADD UNIQUE(aggregate_type,aggregate_id,sequence);
         CREATE TABLE even_streams PARTITION OF by_stream FOR VALUES WITH (MODULUS 2,REMAINDER 0);
         CREATE TABLE odd_streams PARTITION OF by_stream FOR VALUES WITH (MODULUS 2,REMAINDER 1)",

@@ -10,6 +10,7 @@ use crate::log::LogEvent;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "event", rename_all = "snake_case")]
 #[non_exhaustive]
+#[allow(clippy::large_enum_variant)] // Keep the public Event(LogEvent) constructor allocation-free.
 pub enum Wake {
     /// First step of a new instance.
     Started,

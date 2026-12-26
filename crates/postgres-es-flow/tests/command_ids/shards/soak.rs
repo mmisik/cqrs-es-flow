@@ -224,6 +224,9 @@ async fn move_group(start: Instant, ends: [&Endpoint; 3], g: i64, n: &mut i64) {
     assert_eq!(active.transfer(), id);
     assert_eq!(active.generation(), g + 1);
     writers(a, b, g + 1).await;
+    let activation_ms = pause.elapsed().as_millis();
+    *n += 1;
+    append(&dst.1, g + 1, *n).await;
     let pause_ms = pause.elapsed().as_millis();
     reconcile(&dst.1, g + 1, *n).await;
     let bytes: i64 = sqlx::query_scalar(
@@ -238,7 +241,7 @@ async fn move_group(start: Instant, ends: [&Endpoint; 3], g: i64, n: &mut i64) {
         start,
         json!({"event":"move","from":src.0.name,"to":dst.0.name,"generation":g+1,
         "image_bytes":bytes,"base_ms":base_ms,"catch_up_ms":catch_ms,"pause_ms":pause_ms,
-        "north_events":*n,"tombstones":1,"writer":dst.0.name}),
+        "activation_ms":activation_ms,"resumed_sequence":*n,"north_events":*n,"tombstones":1,"writer":dst.0.name}),
     );
 }
 
@@ -289,7 +292,7 @@ async fn combined() {
     };
     record(
         start,
-        json!({"event":"start","requested_seconds":seconds,"moves":moves,"accelerated":accelerated,"moving_messages":true,"pending_age":"both_primaries"}),
+        json!({"event":"start","requested_seconds":seconds,"moves":moves,"accelerated":accelerated,"pause_endpoint":"committed_write","moving_messages":true,"pending_age":"both_primaries"}),
     );
     loop {
         // Drive the same nominal 10-second ticks without pacing the producer.
@@ -459,7 +462,7 @@ async fn combined() {
     }
     if accelerated {
         assert_eq!(tick, 8640);
-        assert_eq!(events, 1464);
+        assert_eq!(events, 1488);
     }
     if seconds >= 86400 {
         assert!(tick >= 8000, "insufficient live traffic");

@@ -11,6 +11,14 @@ hand.
 Every Rust block below is compiled as a doctest (each on its own, so each repeats its imports),
 except the grammar overview, which says why.
 
+## Integration messaging
+
+Derive `Message` on a serde payload and `MessageRegistry` on an enum of payloads.
+Mark async methods with `#[publish]` inside an `#[outbox]` impl or `#[consume]`
+inside an `#[inbox]` impl. The [compiled example](../nats-es-flow/README.md)
+shows both sides of delivery. The generated code uses the core traits and
+works with any transport.
+
 ## `#[workflow(name = "..", workflow = Type)]`
 
 A workflow is an enum. Each variant is a state; the type after `=` lists the states it may move

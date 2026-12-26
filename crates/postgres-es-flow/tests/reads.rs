@@ -103,7 +103,7 @@ async fn same_snapshot_and_all_sources(pool: PgPool) {
     project(&pool, false).await;
     assert!(matches!(
         router.ask_after(Counts, token, SHORT).await,
-        Err(ReadError::Timeout)
+        Err(ReadError::MissingSource("solo"))
     ));
     project(&pool, true).await;
     router
@@ -277,6 +277,7 @@ async fn physical() {
         .unwrap();
     MIGRATOR.run(&primary).await.unwrap();
     setup(&primary).await;
+    // Register the second source on the primary after replay pauses below.
     execute(
         &primary,
         "CREATE ROLE reader LOGIN PASSWORD 'reader';
@@ -300,6 +301,9 @@ async fn physical() {
     for n in 1..=2 {
         if n == 1 {
             pause(&admin).await;
+        }
+        if n == 1 {
+            project(&primary, true).await;
         }
         let token = command(&primary).await;
         if n == 2 {

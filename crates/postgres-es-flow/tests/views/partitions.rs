@@ -549,11 +549,25 @@ async fn wait_needs_every_partition_including_filtered_and_empty_ones(pool: PgPo
             .handled,
         Some(LogPosition::START)
     );
+    // A parked child already at the target does not block the lagging child.
+    sqlx::query("UPDATE flow_checkpoints SET parked=true WHERE partition_id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(matches!(
         read().await,
         Err(postgres_es_flow::reads::ReadError::Timeout)
     ));
     hold.rollback().await.unwrap();
+    sqlx::query("UPDATE flow_checkpoints SET parked=true WHERE partition_id=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        read().await,
+        Err(postgres_es_flow::reads::ReadError::ParkedSource("tally"))
+    ));
+    db.resume_partition("tally", 7, 0).await.unwrap();
     rt.run_once().await.unwrap();
     let reads = QueryHandle::new(TallyReader(repo(&pool))).with_consistency(
         Consistency::new(Arc::new(db.clone())).with_timeout(Duration::from_secs(3)),
@@ -582,7 +596,7 @@ async fn wait_needs_every_partition_including_filtered_and_empty_ones(pool: PgPo
     ));
     assert!(matches!(
         read().await,
-        Err(postgres_es_flow::reads::ReadError::Timeout)
+        Err(postgres_es_flow::reads::ReadError::MissingSource("tally"))
     ));
 }
 

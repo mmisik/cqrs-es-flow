@@ -11,7 +11,19 @@ everything else (handlers, workflows, deadlines) reads that log with a durable c
 This crate holds the backend-independent core: the traits, the `Worker`, an in-memory store and
 a test harness. For a database, add [`postgres-es-flow`](https://crates.io/crates/postgres-es-flow).
 For a complete application, read the
-[checkout example](https://github.com/OWNER/cqrs-es-flow/tree/main/examples/checkout).
+[checkout example](https://github.com/mmisik/cqrs-es-flow/tree/main/examples/checkout).
+
+For service-to-service delivery, `messaging` defines the transactional inbox and
+outbox, broker traits and relay operations. The
+[JetStream guide](https://github.com/mmisik/cqrs-es-flow/tree/main/crates/nats-es-flow)
+shows `#[derive(Message)]`, `#[derive(MessageRegistry)]`, `#[outbox]` and `#[inbox]`.
+The generated implementations use the public traits. With default features disabled,
+the declarative `message_contracts!`, `outbox_handler!` and `inbox_handler!` still work.
+
+An `#[outbox]` subscription stages through `FlowTx`. The Postgres backend implements
+`TxOps::stage_message` in the checkpoint transaction. Custom stores can implement that
+hook to support the same handlers. The default hook returns an error so a store without
+an outbox cannot advance the checkpoint past an unstaged publication.
 
 | You write | What it is |
 |---|---|

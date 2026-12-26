@@ -705,7 +705,7 @@ async fn arm_wait(
     .map_err(storage)?;
     let missed = sqlx::query(
         "SELECT l.position, l.tx::text AS tx, l.aggregate_type, l.aggregate_id, l.sequence,
-                l.event_type, l.event_version, l.payload, l.metadata, l.occurred_at
+                l.event_type, l.event_version, l.payload, l.metadata, l.occurred_at, l.event_id
            FROM flow_log l
           WHERE l.aggregate_type = $1 AND l.aggregate_id = $2
             AND (cardinality($3::text[]) = 0 OR l.event_type = ANY ($3))
@@ -761,6 +761,7 @@ async fn arm_wait(
         row.try_get("payload").map_err(storage)?,
         row.try_get("occurred_at").map_err(storage)?,
     )
+    .with_event_id(row.try_get("event_id").map_err(storage)?)
     .with_event_version(row.try_get::<String, _>("event_version").map_err(storage)?)
     .with_metadata(row.try_get("metadata").map_err(storage)?);
     let wake = serde_json::to_value(Wake::Event(event.clone()))?;

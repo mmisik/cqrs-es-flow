@@ -1,0 +1,23 @@
+error: message version must be positive
+ --> tests/ui/messaging_invalid.rs:5:56
+  |
+5 | #[message(kind = "Placed", route = "orders", version = 0)]
+  |                                                        ^
+
+error: expected a single payload, e.g. `Placed(OrderPlaced)`
+  --> tests/ui/messaging_invalid.rs:10:5
+   |
+10 |     Placed,
+   |     ^^^^^^
+
+error: duplicate private event mapping
+  --> tests/ui/messaging_invalid.rs:20:23
+   |
+20 |     #[publish(event = "Placed")]
+   |                       ^^^^^^^^
+
+error: expected a mutable transaction reference
+  --> tests/ui/messaging_invalid.rs:29:32
+   |
+29 |     async fn placed(&self, tx: &(), body: Invalid) -> Invalid { body }
+   |                                ^^^

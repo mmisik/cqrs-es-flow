@@ -49,7 +49,7 @@ def topology(versions):
     """Run the manual CI topology cases locally, recording each exit status."""
     cases = [("shards", mode) for mode in (
         "--local-checkout", "--checkout", "--authority", "--stopped", "--online", "--workflow-moves",
-        "--online-load steady", "--online-load overload",
+        "--online-load steady", "--online-load overload", "--online-load largest",
         "--example", "--isolation", "", "--combined", "--receipts", "--import-crashes",
         "--combined-replica", "--recovery", "--placement", "--partitioned",
         "--partitioned --combined")]
@@ -123,12 +123,17 @@ def report(path):
     full = start["requested_seconds"] >= 86400
     accelerated = start.get("accelerated", False)
     moving = start.get("moving_messages", False)
+    endpoint = start.get("pause_endpoint", "writer_probe")
+    if endpoint not in ("writer_probe", "committed_write"):
+        raise ValueError("unknown pause endpoint")
+    committed = endpoint == "committed_write"
     if accelerated:
         # 8,640 nominal ticks, six sends every fifth tick and on fault ticks.
         faults = {(8640 * i + 24) // 25 for i in range(1, 25)}
         intents = sum(6 if t % 5 == 0 or t in faults else 1 for t in range(8640))
         if (start["requested_seconds"] != 0 or end["ticks"] != 8640
-                or end["west_intents"] != intents + (24 if moving else 0) or end["north_events"] != 1464):
+                or end["west_intents"] != intents + (24 if moving else 0)
+                or end["north_events"] != (1488 if committed else 1464)):
             raise ValueError("accelerated workload incomplete")
     count = 24 if full or accelerated else 4
     gaps = [b["elapsed_ms"] - a["elapsed_ms"] for a, b in zip(rows, rows[1:])]
@@ -186,6 +191,10 @@ def report(path):
                 or move["tombstones"] != 1 or move["north_events"] <= previous
                 or move["image_bytes"] <= 0):
             raise ValueError("invalid generation or reconciliation")
+        if committed and (move.get("resumed_sequence") != move["north_events"]
+                          or move["north_events"] < previous + 2
+                          or not 0 <= move["activation_ms"] <= move["pause_ms"]):
+            raise ValueError("missing resumed write evidence")
         previous = move["north_events"]
     if (end["generation"] != count + 1 or end["north_events"] < previous
             or end["west_intents"] != end["south_effects"] or end["west_intents"] < count * 6
@@ -193,7 +202,11 @@ def report(path):
             or end["pending"] or any(r["pending"] for r in recoveries)):
         raise ValueError("intent accounting mismatch")
     return dict(end, scope="accelerated" if accelerated else "24h" if full else "short",
-                pending_age=sampler,
+                pending_age=sampler, pause_endpoint=endpoint,
+                owners={"north": dict(events=end["north_events"], intents=end.get("north_intents"),
+                                      effects=end.get("north_effects"), generation=end["generation"]),
+                        "west": dict(intents=end["west_intents"]),
+                        "south": dict(effects=end["south_effects"])},
                 total_intents=end["west_intents"] + end.get("north_intents", 0),
                 image_bytes=sum(r["image_bytes"] for r in moves),
                 max_pause_ms=max(r["pause_ms"] for r in moves),

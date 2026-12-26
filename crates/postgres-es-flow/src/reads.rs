@@ -18,7 +18,7 @@ pub enum Receipt<'a> {
 #[derive(Clone, Copy)]
 enum Target<'a> {
     Local(ConsistencyToken),
-    Proven(Receipt<'a>),
+    Proven(&'a [Receipt<'a>]),
 }
 
 use std::time::Duration;
@@ -66,6 +66,12 @@ pub enum ReadError {
     /// Strict reads require at least one declared source.
     #[error("no projection sources")]
     NoSources,
+    /// The primary has no complete checkpoint for this physical subscription.
+    #[error("missing projection source: {0}")]
+    MissingSource(&'static str),
+    /// A parked checkpoint on the primary blocks this target.
+    #[error("parked projection source: {0}")]
+    ParkedSource(&'static str),
     /// Endpoint role or physical database identity changed.
     #[error("unexpected PostgreSQL endpoint")]
     Endpoint,
@@ -229,7 +235,20 @@ impl PgReadRouter {
         route: Option<Fallback>,
         budget: Duration,
     ) -> Result<Q::Output, ReadError> {
-        self.run(query, Some(Target::Proven(receipt)), route, budget)
+        self.ask_receipts(query, &[receipt], route, budget).await
+    }
+
+    /// Resolve a nonempty set of receipts from one fenced history together.
+    /// Verify every event proof in the serving snapshot and require all physical
+    /// sources to cover the greatest position. Empty writes add no position.
+    pub async fn ask_receipts<Q: PgRead>(
+        &self,
+        query: Q,
+        receipts: &[Receipt<'_>],
+        route: Option<Fallback>,
+        budget: Duration,
+    ) -> Result<Q::Output, ReadError> {
+        self.run(query, Some(Target::Proven(receipts)), route, budget)
             .await
     }
 
@@ -251,37 +270,43 @@ impl PgReadRouter {
                 return Err(ReadError::NoSources);
             }
             self.authorize().await?;
-            let (target, proof) = match target {
-                None => (None, None),
-                Some(Target::Local(token)) if self.fence.is_none() => (Some(token), None),
-                Some(Target::Local(_)) => return Err(ReadError::Unproven),
-                Some(Target::Proven(receipt)) => {
+            let mut proofs = Vec::new();
+            let target = match target {
+                None => None,
+                Some(Target::Local(token)) if self.fence.is_none() => Some(token),
+                Some(Target::Local(_) | Target::Proven([])) => return Err(ReadError::Unproven),
+                Some(Target::Proven(receipts)) => {
                     let generation = self.fence.as_ref().ok_or(ReadError::Unproven)?.generation;
-                    let proof = match receipt {
-                        Receipt::Issued(sent) => sent.resolve(&self.primary, generation).await?,
-                        Receipt::Token(token) => {
-                            let mut tx =
-                                lineage::primary_snapshot(&self.primary, generation).await?;
-                            token.verify(&mut tx).await?;
-                            tx.commit().await?;
-                            Some(token)
+                    let mut tx = primary_snapshot(&self.primary, generation).await?;
+                    for &receipt in receipts {
+                        limit_statement(&mut tx, deadline).await?;
+                        match receipt {
+                            Receipt::Issued(sent) => proofs.extend(sent.resolve_on(&mut tx).await?),
+                            Receipt::Token(token) => {
+                                token.verify(&mut tx).await?;
+                                proofs.push(token);
+                            }
                         }
-                    };
-                    (proof.map(LineageToken::local), proof)
+                    }
+                    tx.commit().await?;
+                    proofs.iter().copied().map(LineageToken::local).max()
                 }
             };
-            let primary = || self.snapshot(false, &sources, target, proof, deadline);
+            let primary = || self.snapshot(false, &sources, target, &proofs, deadline);
             let mut tx = match route {
                 None => primary().await?,
                 Some(Fallback::Never) => {
-                    self.snapshot(true, &sources, target, proof, deadline)
+                    self.snapshot(true, &sources, target, &proofs, deadline)
                         .await?
                 }
                 Some(Fallback::PrimaryAfter(wait)) => {
                     // A successful replica snapshot also serves the handler.
                     // Keep the SQL cap tied to the request, not the fallback delay.
-                    match timeout(wait, self.snapshot(true, &sources, target, proof, deadline))
-                        .await
+                    match timeout(
+                        wait,
+                        self.snapshot(true, &sources, target, &proofs, deadline),
+                    )
+                    .await
                     {
                         Ok(Ok(tx)) => tx,
                         Ok(Err(error @ (ReadError::Endpoint | ReadError::Retired))) => {
@@ -327,7 +352,7 @@ impl PgReadRouter {
         standby: bool,
         sources: &Sources,
         target: Option<ConsistencyToken>,
-        proof: Option<LineageToken>,
+        proofs: &[LineageToken],
         deadline: tokio::time::Instant,
     ) -> Result<Snapshot, ReadError> {
         let pool = if standby {
@@ -335,7 +360,7 @@ impl PgReadRouter {
         } else {
             &self.primary
         };
-        loop {
+        'poll: loop {
             let mut tx = begin_snapshot(pool, true).await?;
             limit_statement(&mut tx, deadline).await?;
             if let Some((_, expected)) = &self.replica {
@@ -358,12 +383,13 @@ impl PgReadRouter {
             {
                 return Err(ReadError::Endpoint);
             }
-            if let Some(proof) = proof {
+            for proof in proofs {
+                limit_statement(&mut tx, deadline).await?;
                 match proof.verify(&mut tx).await {
                     Err(ReadError::Unproven) if standby => {
                         tx.rollback().await?;
                         sleep(Duration::from_millis(10)).await;
-                        continue;
+                        continue 'poll;
                     }
                     result => result?,
                 }
@@ -373,21 +399,32 @@ impl PgReadRouter {
             };
             let position = token.position();
             let sql = format!(
-                "SELECT EXISTS(SELECT FROM ({COVERAGE}) progress
-                   WHERE (tx,position)>=($2::text::xid8,$3))
-                 AND EXISTS(SELECT FROM flow_log WHERE tx=$2::text::xid8 AND position=$3)"
+                "SELECT (tx,position)>=($2::text::xid8,$3)
+                    AND EXISTS(SELECT FROM flow_log WHERE tx=$2::text::xid8 AND position=$3),
+                    parked AND (tx,position)<($2::text::xid8,$3)
+                      AND (parked_tx IS NULL OR (parked_tx,parked_pos)<($2::text::xid8,$3))
+                 FROM ({COVERAGE}) progress"
             );
             let mut ready = true;
             for name in sources.iter() {
                 limit_statement(&mut tx, deadline).await?;
-                ready = sqlx::query_scalar(&sql)
+                let progress: Option<(bool, bool)> = sqlx::query_as(&sql)
                     .bind(name)
                     .bind(position.tx.to_string())
                     .bind(position.position)
-                    .fetch_one(&mut *tx)
+                    .fetch_optional(&mut *tx)
                     .await?;
-                if !ready {
-                    break;
+                // Standby registration and unpark operations may still be in WAL.
+                // On the primary, inspect later sources even if an earlier one lags.
+                match progress {
+                    None if !standby => return Err(ReadError::MissingSource(name)),
+                    Some((_, true)) if !standby => return Err(ReadError::ParkedSource(name)),
+                    Some((true, _)) => {}
+                    _ if standby => {
+                        ready = false;
+                        break;
+                    }
+                    _ => ready = false,
                 }
             }
             if ready {

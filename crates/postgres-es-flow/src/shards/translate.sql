@@ -47,12 +47,13 @@ UPDATE m_events SET metadata=jsonb_set(metadata::jsonb,'{correlation_id}',
 INSERT INTO public.events SELECT e.* FROM m_events e JOIN m_flow_log l
  USING(aggregate_type,aggregate_id,sequence) ORDER BY l.tx,l.position;
 INSERT INTO public.flow_log(tx,aggregate_type,aggregate_id,sequence,event_type,event_version,
-                             payload,metadata,occurred_at,erased)
+                             payload,metadata,occurred_at,erased,event_id)
 SELECT x.dst,l.aggregate_type,l.aggregate_id,l.sequence,l.event_type,l.event_version,
-       l.payload,l.metadata,l.occurred_at,l.erased
+       l.payload,l.metadata,l.occurred_at,l.erased,l.event_id
 FROM m_flow_log l JOIN m_xid x ON l.tx=x.src ORDER BY l.tx,l.position
 ON CONFLICT(aggregate_type,aggregate_id,sequence) DO UPDATE
-SET position=excluded.position,tx=excluded.tx,occurred_at=excluded.occurred_at,erased=excluded.erased,
+SET event_id=excluded.event_id,position=excluded.position,tx=excluded.tx,
+    occurred_at=excluded.occurred_at,erased=excluded.erased,
     metadata=excluded.metadata,payload=excluded.payload;
 
 INSERT INTO public.flow_commands(aggregate_type,aggregate_id,command_id,tx,recorded_at)

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use cqrs_es::persist::{EventUpcaster, SerializedEvent};
 use cqrs_es::{Aggregate, EventEnvelope};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::error::DecodeError;
 
@@ -40,6 +40,9 @@ impl LogPosition {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LogEvent {
+    /// Durable event identity assigned at capture, preserved across replay and moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<uuid::Uuid>,
     /// Where the event sits in the log.
     pub position: LogPosition,
     /// `Aggregate::TYPE` of the source aggregate.
@@ -77,6 +80,7 @@ impl LogEvent {
         occurred_at: DateTime<Utc>,
     ) -> Self {
         Self {
+            event_id: None,
             position,
             aggregate_type: aggregate_type.into(),
             aggregate_id: aggregate_id.into(),
@@ -88,6 +92,12 @@ impl LogEvent {
             occurred_at,
             erased: false,
         }
+    }
+
+    /// Attach the stored identity. Backends must reuse it on every read.
+    pub fn with_event_id(mut self, id: uuid::Uuid) -> Self {
+        self.event_id = Some(id);
+        self
     }
 
     /// Sets [`event_version`](Self::event_version).
@@ -137,6 +147,18 @@ impl LogEvent {
             event_type: self.event_type.clone(),
             event_version: self.event_version.clone(),
             source,
+        })
+    }
+
+    /// The raw payload as `T`, whose serde format must match the stored one. An enum in serde's
+    /// default format is stored as `{"Variant": {..}}`, and as `{"type": "Variant", ..}` with
+    /// `#[serde(tag = "type")]`.
+    pub fn payload_as<T: DeserializeOwned>(&self) -> Result<T, DecodeError> {
+        serde_json::from_value(self.payload.clone()).map_err(|error| DecodeError {
+            aggregate_type: self.aggregate_type.clone(),
+            event_type: self.event_type.clone(),
+            event_version: self.event_version.clone(),
+            source: error.into(),
         })
     }
 
@@ -220,6 +242,7 @@ mod tests {
 
     fn ev(agg: &str, ty: &str) -> LogEvent {
         LogEvent {
+            event_id: Some(uuid::Uuid::new_v4()),
             position: LogPosition::new(1, 1),
             aggregate_type: agg.into(),
             aggregate_id: "a1".into(),

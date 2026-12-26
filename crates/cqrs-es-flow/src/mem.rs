@@ -188,6 +188,7 @@ impl MemState {
         for e in events {
             self.next_position += 1;
             self.log.push(LogEvent {
+                event_id: Some(uuid::Uuid::new_v4()),
                 position: LogPosition::new(tx, self.next_position),
                 aggregate_type: e.aggregate_type,
                 aggregate_id: e.aggregate_id,

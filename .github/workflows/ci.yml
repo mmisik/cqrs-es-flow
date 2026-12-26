@@ -5,6 +5,16 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      owner_orders:
+        description: Largest moving owner in seeded orders (minimum 128)
+        type: number
+        default: 256
+        required: true
+      accelerated:
+        description: Run 8640 ticks and 24 moves instead of the 60-second rehearsal
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -70,13 +80,22 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
+      - name: Postgres to JetStream round trip
+        if: matrix.postgres == '17'
+        env:
+          NATS_URL: nats://127.0.0.1:4222
+        run: |
+          docker run -d --rm --name flow-js -p 127.0.0.1:4222:4222 nats:2.10-alpine -js -m 8222
+          trap 'docker stop flow-js' EXIT
+          timeout 30 bash -c 'until docker exec flow-js wget -qO- http://127.0.0.1:8222/healthz; do sleep 1; done'
+          cargo test --locked -p nats-es-flow --test jetstream -- --ignored
 
   # The drivers create isolated databases, stop servers and promote a standby.
   # Keep these fault injections separate from the SQLx service above.
   topology:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -110,7 +129,33 @@ jobs:
       - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --stopped
       - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --online
       - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --workflow-moves
-      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --online-load steady
-      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --online-load overload
+      - name: Record qualification inputs
+        env:
+          OWNER_ORDERS: ${{ inputs.owner_orders }}
+          ACCELERATED: ${{ inputs.accelerated }}
+        run: |
+          mkdir target/phase11
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          {
+            echo "revision=$GITHUB_SHA postgres=$PG_MAJOR orders=$OWNER_ORDERS accelerated=$ACCELERATED"
+            echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            docker image inspect "postgres:$PG_MAJOR-alpine" --format '{{json .RepoDigests}}'
+            rustc -Vv
+            python3 --version
+          } > target/phase11/inputs.txt
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --online-load steady --output target/phase11/steady.json
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --online-load overload --output target/phase11/overload.json
+      - run: python3 -B tests/topology/shards.py "$PG_MAJOR" --online-load largest --owner-orders "$OWNER_ORDERS" --output target/phase11/largest.json
+        env:
+          OWNER_ORDERS: ${{ inputs.owner_orders }}
       - run: python3 -B tests/topology/transfer.py "$PG_MAJOR"
-      - run: python3 -B tests/topology/phase11.py --postgres "$PG_MAJOR" --seconds 60 --output target/phase11.jsonl
+      - name: Reconcile combined failures
+        run: |
+          python3 -B tests/topology/phase11.py --postgres "$PG_MAJOR" ${{ inputs.accelerated && '--accelerated' || '--seconds 60' }} --output target/phase11/timeline.jsonl
+          python3 -B tests/topology/phase11.py --report target/phase11/timeline.jsonl > target/phase11/report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase11-${{ github.sha }}-pg${{ matrix.postgres }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/phase11/
+          if-no-files-found: error

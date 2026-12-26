@@ -12,6 +12,30 @@ Table and column names keep the older vocabulary on purpose (`flow_sagas`, a `sa
 `flow.saga` metadata keys, `flow_saga_steps_total` metrics): the API says *workflow*, the stored
 data says *saga*, so existing databases and dashboards need no migration.
 
+## Optional integration messaging
+
+Apply [`messaging::SCHEMA`](src/messaging.sql) in your application's migrations.
+Use `Outbox::stage` on `PgTx` in a subscription or `PgOutbox(&mut tx)` in a SQLx
+transaction. `PgMessaging(pool)` supplies the relay and inbox for any transport.
+The [JetStream example](../nats-es-flow/README.md) shows both ends.
+
+Event-derived facts use the source, stored `flow_log.event_id`, message kind and output
+index. Replaying a captured row reuses its identity, including after a shard move.
+Recreating an erased stream assigns fresh UUIDs. Violations are keyed by subscription
+and event UUID. Keep the original UUID when repairing a violation.
+
+For deployments testing the earlier integration schema, provision fresh integration
+tables before using this version. `CREATE TABLE IF NOT EXISTS` cannot upgrade the old
+violation key. Replaying previously exported facts under the new scheme produces new
+IDs, so preserve existing checkpoints and reconcile any pending publications first.
+
+The application owns these tables. Core migration, verification, erasure, pruning,
+and shard transfer do not manage them. Outbox bodies contain the complete public JSON.
+`flow_integration_violations` lists events skipped by `#[outbox(malformed = record)]`,
+including their aggregate IDs but no payload.
+Keep unpublished rows until confirmed and keep deduplication records for the entire replay
+window. Deleting a record can allow an old operation to run again.
+
 ## How it works
 
 * An `AFTER INSERT` trigger on the postgres-es `events` table copies every event into `flow_log`
@@ -533,6 +557,14 @@ your transaction instead. The options (`PruneOptions`, defaults shown):
   number of batches and `complete` — `false` means the budget stopped the pass early; call
   again to continue.
 
+Both APIs reject negative ages before deleting anything. A bounded pass checks for
+eligible commands first, so an empty command ledger leaves even a single batch
+available for finished instances. Read-only checks do not consume the batch budget.
+
+Use `preview_prune(pool, &options)` or `preview_prune(&mut *tx, &options)` to count
+eligible commands, instances, waits and history in one read-only snapshot. Counts
+ignore batch limits and can change before deletion.
+
 Pruning a pruned database again is a no-op (all zeros). Ages are measured against the wall
 clock at the call. What pruning does **not** cover: `flow_log` (permanent by design — it is
 erased per aggregate, above), running/waiting/ready instances, deadlines, checkpoints,
@@ -825,7 +857,13 @@ async fn read(primary: PgPool, standby: PgPool, target: ConsistencyToken)
   ensure their filters include the events. The router checks the log position
   and every checkpoint (including minimum partition coverage) in the same
   read-only repeatable-read transaction that serves the result. It releases
-  insufficient snapshots between polls. Missing or stalled progress can time out.
+  insufficient snapshots between polls. On the primary, a missing or incomplete
+  checkpoint returns `ReadError::MissingSource`. A parked checkpoint returns
+  `ReadError::ParkedSource` only if it blocks the requested position. On a
+  standby both conditions can reflect replay lag, so polling or fallback
+  continues until the deadline. Register sources before serving strict reads.
+  Names bind to physical subscriptions. For published generations use
+  `store.projection_snapshot(name, target)` on the primary.
 * The budget starts at the router call. Account separately for earlier token
   resolution. Acquisition, polling, optional fallback and query execution share
   that budget. Fallback starts a new verification on the primary after a replica
@@ -883,6 +921,11 @@ returning results, including relaxed reads and primary fallback.
   `Receipt::Token(token)`. Only accept trusted tokens. The `r1:` string
   carries the issuing generation, random write UUID and local position.
   It is unauthenticated. Fenced routers reject bare local tokens.
+* For several writes in one fenced history, use
+  `router.ask_receipts(query, &receipts, route, budget)` with a nonempty slice.
+  The router resolves all receipts in one primary snapshot, rechecks every
+  event proof in the serving snapshot and waits for every source to cover
+  the greatest position. Verified zero-event writes add no wait.
 * The send records the last event sequence and write UUID before returning.
   Duplicates use the observed stream head and require a write UUID there.
   Only a successful empty send checked against the issuing events tables
@@ -1760,6 +1803,11 @@ know, it stops with an error naming the version and changes nothing.
 database was provisioned with the earlier split migrations, reprovision it with the consolidated
 baseline. The ledger records the earlier scripts and `migrate` and `verify` reject that schema.
 
+`0002_event_identity.sql` gives each existing and future log row a persistent UUID.
+On a populated database this rewrites `flow_log` under an exclusive lock. Plan for
+the rewrite before upgrading workers, and apply the migration on every shard before
+moving streams.
+
 Keep the original ledger intact. Never edit checksums or run the new script
 over a previous development schema. Preserve any needed data separately
 before provisioning a fresh database. Use backups from the same baseline
@@ -1776,6 +1824,7 @@ ledger, so `migrate` would try to apply them again.
 |---|---|
 | `src/schema.rs` | `migrate`, `MIGRATIONS`, the `flow_schema_migrations` ledger |
 | `migrations/0001_initial.sql` | Flow schema, capture, projection routing and progress, diagnostics, erasure, retention and restore helpers |
+| `migrations/0002_event_identity.sql` | Persistent UUIDs for captured events |
 | `src/install.rs`, `src/forget.rs`, `src/prune.rs`, `src/restore.rs` | `install_capture`, `erase_aggregate` / `forget_aggregate` / `erase_instance` / `tombstone_aggregate`, `prune`, `rebase_after_logical_restore`, `committed_head` |
 | `src/view.rs` | `PgViewHandler` |
 | `src/snapshot.rs` | `PgSnapshotRepository`, `SNAPSHOTS_DDL`, `verify_snapshot_table`, invalidation helpers (`snapshot` feature) |

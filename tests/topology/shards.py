@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+from pathlib import Path
 import subprocess
 import time
 from contextlib import ExitStack
@@ -120,14 +121,21 @@ def drill(binary, version, args):
                     "online" if args.online else "stopped" if args.stopped else "partitions")
             if args.online_load:
                 env["FLOW_PROFILE"] = args.online_load
+                env["FLOW_OWNER_ORDERS"] = str(args.owner_orders)
             result = subprocess.run([binary, f"shards::authority_drill::{case}", "--ignored", "--exact",
-                                     "--nocapture"], env=env, timeout=180, text=True,
+                                     "--nocapture"], env=env, timeout=900 if args.online_load == "largest" else 180, text=True,
                                     stdout=subprocess.PIPE if args.online_load else None)
             if args.online_load:
                 print(result.stdout, flush=True)
             result.check_returncode()
-            if args.online_load and "ONLINE_LOAD " not in result.stdout:
-                raise RuntimeError("missing online load result")
+            if args.online_load:
+                row, = [json.loads(line.removeprefix("ONLINE_LOAD "))
+                        for line in result.stdout.splitlines() if line.startswith("ONLINE_LOAD ")]
+                if row["profile"] != args.online_load or row["pause_endpoint"] != "committed_write":
+                    raise RuntimeError("unexpected online load result")
+                if args.output:
+                    with args.output.open("x", encoding="utf-8") as output:
+                        print(json.dumps(dict(row, postgres=version)), file=output)
             return
         if args.isolation:
             from commit_loss import isolation
@@ -198,7 +206,9 @@ if __name__ == "__main__":
     mode.add_argument("--receipts", action="store_true")
     mode.add_argument("--authority", action="store_true")
     mode.add_argument("--workflow-moves", action="store_true")
-    mode.add_argument("--online-load", choices=["steady", "overload"])
+    mode.add_argument("--online-load", choices=["steady", "overload", "largest"])
+    parser.add_argument("--owner-orders", type=int, help="seed orders for largest profile (default 256)")
+    parser.add_argument("--output", type=Path, help="new JSON file for one online load result")
     mode.add_argument("--online", action="store_true")
     mode.add_argument("--stopped", action="store_true")
     mode.add_argument("--isolation", action="store_true")
@@ -211,6 +221,11 @@ if __name__ == "__main__":
     parser.add_argument("--partitioned", action="store_true",
                         help="use four hash leaves each for events and snapshots on both primaries")
     args = parser.parse_args()
+    if args.output and (not args.online_load or len(args.versions) != 1):
+        parser.error("--output requires one PostgreSQL version and --online-load")
+    if args.owner_orders is not None and (args.online_load != "largest" or args.owner_orders < 128):
+        parser.error("--owner-orders requires --online-load largest and at least 128 orders")
+    args.owner_orders = args.owner_orders or 256
     if args.partitioned and (args.checkout or args.local_checkout or args.example):
         parser.error("--partitioned cannot be used with checkout or example modes")
     if args.example:

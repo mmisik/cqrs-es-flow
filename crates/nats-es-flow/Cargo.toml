@@ -1,0 +1,30 @@
+[package]
+name = "nats-es-flow"
+description = "NATS JetStream transport for cqrs-es-flow transactional messaging"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["cqrs", "event-sourcing", "nats", "jetstream", "outbox"]
+categories.workspace = true
+authors.workspace = true
+include = ["src/**/*", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[dependencies]
+async-nats.workspace = true
+cqrs-es-flow.workspace = true
+futures.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+cqrs-es-flow = { workspace = true, features = ["macros"] }
+postgres-es-flow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

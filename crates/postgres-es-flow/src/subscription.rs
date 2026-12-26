@@ -134,6 +134,23 @@ impl TxOps for PgTx {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn stage_message<'a>(
+        &'a mut self,
+        registry: &'a dyn cqrs_es_flow::messaging::Registry,
+        message: &'a cqrs_es_flow::messaging::Envelope,
+    ) -> BoxFuture<'a, Result<(), FlowError>> {
+        Box::pin(
+            async move { cqrs_es_flow::messaging::Outbox::stage(self, &registry, message).await },
+        )
+    }
+
+    fn record_violation<'a>(
+        &'a mut self,
+        violation: &'a cqrs_es_flow::messaging::Violation<'a>,
+    ) -> BoxFuture<'a, Result<(), FlowError>> {
+        Box::pin(crate::messaging::record_violation(self.sqlx(), violation))
+    }
 }
 
 impl SubscriptionTx for PgTx {

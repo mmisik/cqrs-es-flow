@@ -1,0 +1,18 @@
+error[E0080]: evaluation panicked: duplicate message kind and version
+  --> tests/ui/messaging_duplicate.rs:13:10
+   |
+13 | #[derive(MessageRegistry)]
+   |          ^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `cqrs_es_flow::messaging::assert_unique_contracts`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/messaging/contract.rs
+   |
+   | /             assert!(
+   | |                 !contracts[i].same_message(&contracts[j]),
+   | |                 "duplicate message kind and version"
+   | |             );
+   | |_____________- in this macro invocation

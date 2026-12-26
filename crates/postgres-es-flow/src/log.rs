@@ -31,7 +31,7 @@ const FIRST_SEQUENCE: u64 = 1;
 ///   (harmless: the key is unique) inner `LIMIT 1` blocks the flattening. sqlx switches to
 ///   generic plans after five executions.
 pub(crate) const READ_BATCH_SQL: &str = "
-SELECT b.position,
+SELECT b.position, b.event_id,
        b.tx::text   AS tx,
        b.aggregate_type,
        b.aggregate_id,
@@ -126,6 +126,7 @@ fn decode(row: &PgRow) -> Result<Fetched, FlowError> {
             row.try_get("payload").map_err(FlowError::storage)?,
             occurred_at,
         )
+        .with_event_id(row.try_get("event_id").map_err(FlowError::storage)?)
         .with_event_version(
             row.try_get::<String, _>("event_version")
                 .map_err(FlowError::storage)?,

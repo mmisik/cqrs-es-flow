@@ -6,6 +6,7 @@ members = [
     "crates/cqrs-es-flow-macros",
     "crates/cqrs-es-flow-snapshot",
     "crates/postgres-es-flow",
+    "crates/nats-es-flow",
     "examples/checkout",
 ]
 # The design-phase spike is a standalone workspace so it never couples to the crates.
@@ -29,6 +30,7 @@ cqrs-es-flow-snapshot = { path = "crates/cqrs-es-flow-snapshot", version = "0.2.
 postgres-es-flow = { path = "crates/postgres-es-flow", version = "0.2.3" }
 
 cqrs-es = "0.5"
+async-nats = { version = "0.50", default-features = false, features = ["jetstream", "ring", "server_2_10"] }
 postgres-es = { version = "0.5", default-features = false, features = ["runtime-tokio-rustls"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "json", "chrono", "uuid", "macros", "migrate", "runtime-tokio-rustls"] }
 

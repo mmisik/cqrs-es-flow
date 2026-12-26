@@ -156,7 +156,7 @@ async fn measure(
     let mut samples = Vec::new();
     loop {
         assert!(
-            start.elapsed() < Duration::from_secs(45),
+            start.elapsed() < Duration::from_secs(if profile == "largest" { 300 } else { 45 }),
             "copy failed to settle"
         );
         let result = op.copy_online(state, id).await;
@@ -184,7 +184,7 @@ async fn measure(
                     && p.lag == 0
                     && tail == applied
                     && !overflow
-                    && profile == "steady" =>
+                    && profile != "overload" =>
             {
                 break;
             }
@@ -213,7 +213,7 @@ async fn cutover(
     profile: &str,
 ) -> (Decision, Option<i64>) {
     let mut prep = None;
-    let active = if profile == "steady" {
+    let active = if profile != "overload" {
         fail_commit(b).await;
         sqlx::query("INSERT INTO timing VALUES(clock_timestamp(),NULL)")
             .execute(a)
@@ -254,6 +254,14 @@ async fn continuous() {
     let profile = std::env::var("FLOW_PROFILE").unwrap();
     let (seed, rate, hot, bandwidth, quota) = match profile.as_str() {
         "steady" => (64, 4, 0, 128 << 10, 8 << 20),
+        "largest" => {
+            let count = std::env::var("FLOW_OWNER_ORDERS")
+                .unwrap()
+                .parse::<i64>()
+                .unwrap();
+            assert!(count >= 128);
+            (count, 4, 90, 512 << 10, 32 << 20)
+        }
         "overload" => (128, 40, 90, 64 << 10, 768 << 10),
         _ => panic!("unknown load profile"),
     };
@@ -357,13 +365,25 @@ async fn continuous() {
     let run = async {
         let copy = async {
             let samples = measure(&op, &state, id, [&a.1, &b.1], &west, start, &profile).await;
+            let base_bytes: i64 =
+                sqlx::query_scalar("SELECT sum(cost)::bigint FROM flow_online_rows WHERE base")
+                    .fetch_one(&a.1)
+                    .await
+                    .unwrap();
             let sizes = [disk(&a.1).await, disk(&b.1).await];
             stop.store(true, SeqCst);
-            (Instant::now(), west.load(SeqCst), sizes, samples)
+            (
+                Instant::now(),
+                west.load(SeqCst),
+                base_bytes,
+                sizes,
+                samples,
+            )
         };
-        let ((), (), sent, (pause, other, sizes, samples)) =
+        let ((), (), sent, (pause, other, base_bytes, sizes, samples)) =
             tokio::join!(moving, work, delivery, copy);
         let (active, prep) = cutover(&op, &state, id, &a.1, &b.1, &profile).await;
+        let activation_ms = pause.elapsed().as_millis();
         let g = active.generation();
         let owner = if g == 1 { &a.1 } else { &b.1 };
         orders(owner)
@@ -385,6 +405,7 @@ async fn continuous() {
             "max_lag":samples.iter().map(|s|s.1).max().unwrap(),
             "oldest_ms":samples.iter().map(|s|s.3).max().unwrap(),
             "disk_before":before,"disk_at_stop":sizes,"west_during_pause":west_pause,
+            "base_bytes":base_bytes,"activation_ms":activation_ms,"pause_endpoint":"committed_write",
             "prep_ms":prep,"pause_ms":pause_ms,"generation":g,"samples":samples});
         (g, elapsed, result)
     };
@@ -397,5 +418,10 @@ async fn continuous() {
     result["north"] = json!(live);
     result["north_per_s"] = json!(live as f64 / elapsed.as_secs_f64());
     result["effects"] = json!(keys.len());
+    result["owners"] = json!({
+        "north":{"generation":g,"events":keys.len(),"completed":keys.len()},
+        "west":{"events":west.load(SeqCst)},
+        "south":{"charges":keys.len()}
+    });
     println!("ONLINE_LOAD {result}");
 }

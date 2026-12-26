@@ -372,3 +372,80 @@ async fn a_zero_batch_size_is_refused(pool: PgPool) {
     );
     assert_eq!(scalar(&pool, "SELECT count(*) FROM flow_commands").await, 0);
 }
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn invalid_ages_reject_the_whole_pass(pool: PgPool) {
+    aged_command(&pool, "old", "one", "40 days").await;
+    aged_command(&pool, "new", "two", "0 days").await;
+    aged_instance(&pool, "100 days", "failed").await;
+    let negative = Some(chrono::Duration::days(-1));
+    for options in [
+        PruneOptions::default().with_commands_older_than(negative),
+        PruneOptions::default().with_finished_after(negative),
+    ] {
+        use cqrs_es_flow::FlowError::Invalid;
+        assert!(matches!(
+            postgres_es_flow::preview_prune(&pool, &options).await,
+            Err(Invalid(_))
+        ));
+        assert!(matches!(
+            postgres_es_flow::prune(&pool, &options).await,
+            Err(Invalid(_))
+        ));
+        let mut tx = pool.begin().await.unwrap();
+        assert!(matches!(
+            postgres_es_flow::prune_in_transaction(&mut tx, &options).await,
+            Err(Invalid(_))
+        ));
+        tx.commit().await.unwrap();
+        assert_eq!(scalar(&pool, "SELECT count(*) FROM flow_commands").await, 2);
+        assert_eq!(scalar(&pool, "SELECT count(*) FROM flow_sagas").await, 1);
+    }
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn one_batch_reaches_finished_instances_and_preview_is_read_only(pool: PgPool) {
+    use postgres_es_flow::{PrunePreview, preview_prune};
+    let options = PruneOptions::default().with_max_batches(Some(1));
+    for transactional in [false, true] {
+        aged_command(&pool, "old", "one", "40 days").await;
+        aged_instance(&pool, "100 days", "completed").await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let preview = preview_prune(&mut *tx, &options).await.unwrap();
+        assert_eq!(
+            preview,
+            PrunePreview {
+                commands: 1,
+                instances: 1,
+                history: 1,
+                waits: 0
+            }
+        );
+        tx.commit().await.unwrap();
+        for finished in [false, true] {
+            let report = if transactional {
+                let mut tx = pool.begin().await.unwrap();
+                let report = postgres_es_flow::prune_in_transaction(&mut tx, &options)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                report
+            } else {
+                postgres_es_flow::prune(&pool, &options).await.unwrap()
+            };
+            assert_eq!(report.batches, 1);
+            assert_eq!(report.commands, u64::from(!finished));
+            assert_eq!(report.instances, u64::from(finished));
+            assert_eq!(report.history, u64::from(finished));
+            assert_eq!(report.complete, finished);
+        }
+        assert_eq!(
+            preview_prune(&pool, &options).await.unwrap(),
+            PrunePreview::default()
+        );
+    }
+}

@@ -1,0 +1,40 @@
+error: expected `park` or `record`
+  --> tests/ui/messaging_unregistered.rs:46:60
+   |
+46 | #[outbox(subscription = "c", source = "store", malformed = skip)]
+   |                                                            ^^^^
+
+error[E0080]: evaluation panicked: published message is missing from `registry`
+  --> tests/ui/messaging_unregistered.rs:30:55
+   |
+30 |     async fn shipped(&self, log: &LogEvent) -> Option<Shipped> { None }
+   |                                                       ^^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `cqrs_es_flow::messaging::assert_registered`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/messaging/contract.rs
+   |
+   |     panic!("published message is missing from `registry`");
+   |     ------------------------------------------------------ in this macro invocation
+
+error[E0080]: evaluation panicked: different message types share a kind and version
+  --> tests/ui/messaging_unregistered.rs:35:1
+   |
+35 | #[outbox(subscription = "b", source = "store")]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `cqrs_es_flow::messaging::assert_unambiguous_outputs`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/messaging/contract.rs
+   |
+   | /             assert!(
+   | |                 !a.same_message(b) || (!a.ty.is_empty() && same(a.ty, b.ty)),
+   | |                 "different message types share a kind and version"
+   | |             );
+   | |_____________- in this macro invocation

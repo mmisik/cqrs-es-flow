@@ -16,11 +16,50 @@ mod check;
 mod command;
 mod deadline;
 mod event_handler;
+mod messaging;
 mod workflow;
 mod workflow_model;
 
 use proc_macro::TokenStream;
 use syn::{DeriveInput, parse_macro_input};
+
+/// Implement the messaging contract with `#[message(kind = "Placed", route = "orders.placed", version = 1)]`.
+/// Optional `validate = path` calls a `fn(&Self) -> bool`. Derive serde traits separately.
+#[proc_macro_derive(Message, attributes(message))]
+pub fn derive_message(input: TokenStream) -> TokenStream {
+    messaging::message(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive a registry for an enum with one message per tuple variant. Use
+/// `Enum::REGISTRY` to validate and `Enum::decode(&envelope)` for typed dispatch.
+#[proc_macro_derive(MessageRegistry)]
+pub fn derive_message_registry(input: TokenStream) -> TokenStream {
+    messaging::registry(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Generate a checkpointed event handler from async `#[publish]` methods.
+/// Supply `subscription` and `source`, optionally `aggregate` and `registry`. Each published
+/// type must be listed in the registry. `malformed = record` records and skips an event that
+/// can never be mapped, where the default `malformed = park` stops the subscription.
+#[proc_macro_attribute]
+pub fn outbox(args: TokenStream, item: TokenStream) -> TokenStream {
+    messaging::outbox(args.into(), parse_macro_input!(item as syn::ItemImpl))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Generate an inbox handler from async `#[consume]` methods and expose the
+/// `consumer = "..."` argument as the handler's `CONSUMER` constant.
+#[proc_macro_attribute]
+pub fn inbox(args: TokenStream, item: TokenStream) -> TokenStream {
+    messaging::inbox(args.into(), parse_macro_input!(item as syn::ItemImpl))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 /// Typestate workflow definition, written as an enum with transition syntax.
 ///

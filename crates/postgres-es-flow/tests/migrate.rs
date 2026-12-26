@@ -342,6 +342,27 @@ async fn a_failing_baseline_rolls_back_and_can_be_retried(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn event_identity_backfills_each_existing_log_row(pool: PgPool) {
+    sqlx::raw_sql(MIGRATIONS[0].sql)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO flow_log (aggregate_type,aggregate_id,sequence,event_type,event_version,payload,metadata)
+         SELECT 'Order','one',n,'Added','1','{}','{}' FROM generate_series(1,2) n",
+    )
+    .execute(&pool).await.unwrap();
+    sqlx::raw_sql(MIGRATIONS[1].sql)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&pool, "SELECT count(DISTINCT event_id) FROM flow_log").await,
+        2
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn the_raw_scripts_apply_with_any_other_tool(pool: PgPool) {
     assert_eq!(
         all_versions(),
@@ -379,11 +400,18 @@ fn the_hidden_sqlx_migrator_matches_the_public_scripts() {
 ///
 /// The hash is over the UTF-8 bytes of the script, the same bytes the ledger's checksum covers
 /// (`sha256(convert_to(sql, 'UTF8'))` in `migrate`).
-const PINNED: &[(i64, &str, &str)] = &[(
-    1,
-    "initial",
-    "8b97e6726155744502e1ff7d399a3408b60ca0f772f8af89cba81608847b3ab0",
-)];
+const PINNED: &[(i64, &str, &str)] = &[
+    (
+        1,
+        "initial",
+        "8b97e6726155744502e1ff7d399a3408b60ca0f772f8af89cba81608847b3ab0",
+    ),
+    (
+        2,
+        "event_identity",
+        "ea8b6c48eb544c8b3dfa0c61876a45e9eb3dbd04a4a5a6d75ea1277a01efa0aa",
+    ),
+];
 
 const FROZEN: &str = "A database stores the checksum it applied, and `migrate` refuses to \
     continue on a mismatch. An intentional pre-production baseline reset must update the pin \

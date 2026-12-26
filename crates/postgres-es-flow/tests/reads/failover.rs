@@ -42,6 +42,79 @@ impl PgRead for MustNotRun {
 }
 
 #[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
+async fn composite_proves_every_write_and_checks_all_sources(pool: PgPool) {
+    setup(&pool).await;
+    provision(&pool, &pool).await;
+    let router = PgReadRouter::fenced(pool.clone(), pool.clone())
+        .await
+        .unwrap();
+    let h = handle(&pool);
+    let first = router
+        .send(&h, "first", increment(), Uuid::new_v4())
+        .await
+        .unwrap();
+    let token = router.token(&first).await.unwrap().unwrap();
+    project(&pool, false).await;
+    project(&pool, true).await;
+    let second = router
+        .send(&h, "second", increment(), Uuid::new_v4())
+        .await
+        .unwrap();
+    let zero = router
+        .send(&h, "empty", CounterCommand::NoOp, Uuid::new_v4())
+        .await
+        .unwrap();
+    let targets = [
+        Receipt::Issued(&second),
+        Receipt::Token(token),
+        Receipt::Issued(&zero),
+    ];
+    assert!(matches!(
+        router.ask_receipts(MustNotRun, &[], None, LIMIT).await,
+        Err(ReadError::Unproven)
+    ));
+    assert!(matches!(
+        router.ask_receipts(MustNotRun, &targets, None, SHORT).await,
+        Err(ReadError::Timeout)
+    ));
+    execute(
+        &pool,
+        "UPDATE flow_checkpoints SET parked=true WHERE name='solo'",
+    )
+    .await;
+    assert!(matches!(
+        router.ask_receipts(MustNotRun, &targets, None, LIMIT).await,
+        Err(ReadError::ParkedSource("solo"))
+    ));
+    assert_eq!(
+        router
+            .ask_receipt(Counts, Receipt::Token(token), None, LIMIT)
+            .await
+            .unwrap(),
+        (false, 1, 1)
+    );
+    execute(
+        &pool,
+        "UPDATE flow_checkpoints SET parked=false WHERE name='solo'",
+    )
+    .await;
+    project(&pool, false).await;
+    project(&pool, true).await;
+    assert_eq!(
+        router
+            .ask_receipts(Counts, &targets, None, LIMIT)
+            .await
+            .unwrap(),
+        (false, 2, 2)
+    );
+    execute(&pool, "DELETE FROM flow_log WHERE aggregate_id='first'").await;
+    assert!(matches!(
+        router.ask_receipts(MustNotRun, &targets, None, LIMIT).await,
+        Err(ReadError::Unproven)
+    ));
+}
+
+#[sqlx::test(migrator = "postgres_es_flow::MIGRATOR")]
 async fn receipts_reject_partial_capture_even_after_a_later_write(pool: PgPool) {
     use cqrs_es_flow::Consistency;
     setup(&pool).await;
@@ -132,6 +205,12 @@ async fn receipts_restore_and_revocation(pool: PgPool) {
             .is_err()
     );
     execute(&pool, "ALTER TABLE events ENABLE TRIGGER flow_log_capture").await;
+    // Keep the sources registered but behind while authority is revoked.
+    execute(
+        &pool,
+        "INSERT INTO flow_checkpoints (name) VALUES ('gate'), ('solo')",
+    )
+    .await;
     let revoke = async {
         tokio::time::sleep(SHORT).await;
         publish(&pool, None).await;

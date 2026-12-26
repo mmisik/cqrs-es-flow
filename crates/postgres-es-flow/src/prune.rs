@@ -96,7 +96,8 @@ const PRUNE_FINISHED_STEP: &str = "SELECT instance_rows, wait_rows, history_rows
 /// added without a semver break.
 ///
 /// Ages are measured against the wall clock at the time of the call (`Utc::now()`) — pruning is
-/// an offline job, not worker-path code, so the worker clock does not apply. A duration so large
+/// an offline job, not worker-path code, so the worker clock does not apply.
+/// Both ages must be non-negative. A duration so large
 /// that `now - age` overflows `DateTime<Utc>` keeps that job off.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -178,9 +179,7 @@ pub struct PruneReport {
 }
 
 impl PruneReport {
-    /// An empty report whose jobs did nothing and are done. `prune`'s own empty pass executes
-    /// one indexed batch statement per enabled job (cheap) and returns these zero counts with
-    /// `complete = true`.
+    /// An empty report with no batch statements executed.
     pub fn done() -> Self {
         Self {
             commands: 0,
@@ -193,88 +192,113 @@ impl PruneReport {
     }
 }
 
-/// Runs one pruning pass on the pool: every batch statement commits on its own, so a pass that
-/// is interrupted keeps its finished batches. See the [crate-level docs](crate) for what is pruned,
-/// the batching semantics and why it cannot fight the Worker. Schedules itself nowhere: call it
-/// from your job runner.
-///
-/// # Errors
-///
-/// [`FlowError::Invalid`] for a [`PruneOptions::batch_size`] of `0`,
-/// [`FlowError::Storage`] for a database failure (the current batch's statement failed; earlier
-/// batches stay committed).
-pub async fn prune(pool: &PgPool, options: &PruneOptions) -> Result<PruneReport, FlowError> {
-    let now = Utc::now();
-    let batch = i64::from(batch_size(options)?);
-    let mut budget = budget(options);
-    let mut report = PruneReport::done();
-
-    if let Some(cutoff) = cutoff(now, options.commands_older_than) {
-        // Full batches until a short one (or the budget) ends the job. A short batch means
-        // fewer than `batch_size` rows qualify at the cutoff — the table is done for this pass.
-        // Stopping at the budget leaves `complete = false`: the last batch was full (or none
-        // ran), so qualifying rows may remain and the caller should run the pass again.
-        loop {
-            if !take(&mut budget) {
-                report.complete = false;
-                break;
-            }
-            let removed: i64 = sqlx::query_scalar(PRUNE_COMMANDS_STEP)
-                .bind(cutoff)
-                .bind(batch)
-                .fetch_one(pool)
-                .await
-                .map_err(storage)?;
-            report.batches += 1;
-            report.commands += count(removed);
-            if count(removed) < u64::from(options.batch_size) {
-                break;
-            }
-        }
-    }
-    if let Some(cutoff) = cutoff(now, options.finished_after) {
-        loop {
-            if !take(&mut budget) {
-                report.complete = false;
-                break;
-            }
-            let (instances, waits, history): (i64, i64, i64) = sqlx::query_as(PRUNE_FINISHED_STEP)
-                .bind(cutoff)
-                .bind(batch)
-                .fetch_one(pool)
-                .await
-                .map_err(storage)?;
-            report.batches += 1;
-            report.instances += count(instances);
-            report.waits += count(waits);
-            report.history += count(history);
-            if count(instances) < u64::from(options.batch_size) {
-                break;
-            }
-        }
-    }
-
-    Ok(report)
+/// Eligible rows at one snapshot, before applying batch limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrunePreview {
+    /// Eligible command ledger entries.
+    pub commands: u64,
+    /// Eligible terminal workflows.
+    pub instances: u64,
+    /// Wait rows belonging to those workflows.
+    pub waits: u64,
+    /// History rows belonging to those workflows.
+    pub history: u64,
 }
 
-/// Runs one pruning pass inside the caller's transaction: every batch statement joins the
-/// transaction, so the whole pass commits (or rolls back) together. Bound it with
-/// [`PruneOptions::with_max_batches`] — a pass inside a transaction is atomic, not resumable.
-/// See [`prune`] for everything else.
+struct Cutoffs {
+    commands: Option<DateTime<Utc>>,
+    finished: Option<DateTime<Utc>>,
+}
+
+impl Cutoffs {
+    fn new(options: &PruneOptions) -> Result<Self, FlowError> {
+        if options.batch_size == 0 {
+            return Err(FlowError::Invalid(
+                "prune batch_size must be at least 1".into(),
+            ));
+        }
+        let now = Utc::now();
+        let cutoff = |age: Option<chrono::Duration>| {
+            if age.is_some_and(|age| age < chrono::Duration::zero()) {
+                return Err(FlowError::Invalid("prune ages must be non-negative".into()));
+            }
+            Ok(age.and_then(|age| now.checked_sub_signed(age)))
+        };
+        Ok(Self {
+            commands: cutoff(options.commands_older_than)?,
+            finished: cutoff(options.finished_after)?,
+        })
+    }
+}
+
+/// Count all eligible rows in one read-only statement on a pool or transaction.
+/// Batch limits are ignored. Concurrent changes may affect a later pruning pass.
+pub async fn preview_prune<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    options: &PruneOptions,
+) -> Result<PrunePreview, FlowError> {
+    let limits = Cutoffs::new(options)?;
+    let (commands, instances, waits, history): (i64, i64, i64, i64) = sqlx::query_as(
+        "WITH finished AS (
+            SELECT id FROM flow_sagas
+            WHERE status IN ('completed','failed','cancelled') AND updated_at <= $2
+         )
+         SELECT (SELECT count(*) FROM flow_commands WHERE recorded_at < $1),
+                (SELECT count(*) FROM finished),
+                (SELECT count(*) FROM flow_waits w JOIN finished f ON w.instance_id = f.id),
+                (SELECT count(*) FROM flow_history h JOIN finished f ON h.subject_id = f.id)",
+    )
+    .bind(limits.commands)
+    .bind(limits.finished)
+    .fetch_one(db)
+    .await
+    .map_err(storage)?;
+    Ok(PrunePreview {
+        commands: count(commands),
+        instances: count(instances),
+        waits: count(waits),
+        history: count(history),
+    })
+}
+
+/// Run a pass with independent autocommit batches. Negative ages and zero batch
+/// sizes return [`FlowError::Invalid`] before any batch runs.
+pub async fn prune(pool: &PgPool, options: &PruneOptions) -> Result<PruneReport, FlowError> {
+    let limits = Cutoffs::new(options)?;
+    let mut conn = pool.acquire().await.map_err(storage)?;
+    run_pass(&mut conn, options, limits).await
+}
+
+/// Run the same pass inside the caller's transaction. All batches commit or roll back together.
 pub async fn prune_in_transaction(
     conn: &mut PgConnection,
     options: &PruneOptions,
 ) -> Result<PruneReport, FlowError> {
-    let now = Utc::now();
-    let batch = i64::from(batch_size(options)?);
-    let mut budget = budget(options);
-    let mut report = PruneReport::done();
+    run_pass(conn, options, Cutoffs::new(options)?).await
+}
 
-    if let Some(cutoff) = cutoff(now, options.commands_older_than) {
-        loop {
-            if !take(&mut budget) {
+async fn run_pass(
+    conn: &mut PgConnection,
+    options: &PruneOptions,
+    limits: Cutoffs,
+) -> Result<PruneReport, FlowError> {
+    let mut report = PruneReport::done();
+    let batch = i64::from(options.batch_size);
+    let budget = options.max_batches.map(u64::from);
+    if let Some(cutoff) = limits.commands {
+        // A bounded pass must not spend its only delete statement on an empty ledger.
+        let mut pending = budget.is_none()
+            || sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM flow_commands WHERE recorded_at < $1)",
+            )
+            .bind(cutoff)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(storage)?;
+        while pending {
+            if budget == Some(report.batches) {
                 report.complete = false;
-                break;
+                return Ok(report);
             }
             let removed: i64 = sqlx::query_scalar(PRUNE_COMMANDS_STEP)
                 .bind(cutoff)
@@ -284,15 +308,20 @@ pub async fn prune_in_transaction(
                 .map_err(storage)?;
             report.batches += 1;
             report.commands += count(removed);
-            if count(removed) < u64::from(options.batch_size) {
-                break;
-            }
+            pending = removed == batch;
         }
     }
-    if let Some(cutoff) = cutoff(now, options.finished_after) {
+    if let Some(cutoff) = limits.finished {
         loop {
-            if !take(&mut budget) {
-                report.complete = false;
+            if budget == Some(report.batches) {
+                report.complete = sqlx::query_scalar(
+                    "SELECT NOT EXISTS(SELECT FROM flow_sagas
+                     WHERE status IN ('completed','failed','cancelled') AND updated_at <= $1)",
+                )
+                .bind(cutoff)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(storage)?;
                 break;
             }
             let (instances, waits, history): (i64, i64, i64) = sqlx::query_as(PRUNE_FINISHED_STEP)
@@ -305,48 +334,20 @@ pub async fn prune_in_transaction(
             report.instances += count(instances);
             report.waits += count(waits);
             report.history += count(history);
-            if count(instances) < u64::from(options.batch_size) {
+            if instances < batch {
                 break;
             }
         }
     }
-
     Ok(report)
 }
 
-/// Validates the batch size (`0` would loop forever: a batch that deletes nothing never ends).
-fn batch_size(options: &PruneOptions) -> Result<u32, FlowError> {
-    if options.batch_size == 0 {
-        return Err(FlowError::Invalid(
-            "prune batch_size must be at least 1".to_owned(),
-        ));
-    }
-    Ok(options.batch_size)
-}
-
-/// `now - age`, or `None` when the age overflows the clock (the job stays off).
-fn cutoff(now: DateTime<Utc>, age: Option<chrono::Duration>) -> Option<DateTime<Utc>> {
-    age.and_then(|age| now.checked_sub_signed(age))
-}
-
-/// The batch budget as a mutable counter (`None` = unlimited).
-fn budget(options: &PruneOptions) -> Option<u64> {
-    options.max_batches.map(u64::from)
-}
-
-/// Takes one batch from the budget; `false` when it is exhausted.
-fn take(budget: &mut Option<u64>) -> bool {
-    match budget {
-        Some(0) => false,
-        Some(n) => {
-            *n -= 1;
-            true
-        }
-        None => true,
-    }
-}
-
 impl PgFlowStore {
+    /// [`preview_prune`] on this store's pool.
+    pub async fn preview_prune(&self, options: &PruneOptions) -> Result<PrunePreview, FlowError> {
+        preview_prune(&self.pool, options).await
+    }
+
     /// [`prune`] on this store's pool.
     pub async fn prune(&self, options: &PruneOptions) -> Result<PruneReport, FlowError> {
         prune(&self.pool, options).await

@@ -227,8 +227,17 @@ async fn round_trip() {
     .await
     .unwrap();
     assert_eq!(charges.len(), 2);
+    async fn placed_id(pool: &sqlx::PgPool, generation: i64) -> Uuid {
+        sqlx::query_scalar("SELECT event_id FROM flow_log WHERE aggregate_id=$1 AND sequence=1")
+            .bind(format!("gnorth/{generation}/late"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+    let original = placed_id(&a.1, 1).await;
     // Pending sends become local. Lose both acknowledgements after commit.
     transfer(&op, 1).await;
+    assert_eq!(placed_id(&b.1, 2).await, original);
     let local = soak::router(&a, &b, 2).await;
     sqlx::raw_sql("CREATE FUNCTION lose_ack() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NEW; END $$;
@@ -250,6 +259,7 @@ async fn round_trip() {
     );
     // Split the inbox and outbox again. Only the short deadline expires.
     transfer(&op, 2).await;
+    assert_eq!(placed_id(&a.1, 3).await, original);
     clock.advance(Duration::from_secs(2));
     drive(
         &a.1,

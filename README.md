@@ -96,15 +96,27 @@ processing from the beginning of the captured log. See the
 | Crate | Role |
 |---|---|
 | [`cqrs-es-flow`](crates/cqrs-es-flow) | Core traits, `Worker`, in-memory store (`MemFlowStore`), `WorkflowTest` harness |
-| [`cqrs-es-flow-macros`](crates/cqrs-es-flow-macros) | `#[workflow]`, `#[event_handler]`, `#[derive(Deadline)]`, `#[derive(Command)]` (use them through `cqrs-es-flow`) |
+| [`cqrs-es-flow-macros`](crates/cqrs-es-flow-macros) | Workflow, event handler, messaging, command and deadline macros (use them through `cqrs-es-flow`) |
 | [`cqrs-es-flow-derive`](crates/cqrs-es-flow-derive) | Derives for `DomainEvent` and `Snapshot` |
 | [`cqrs-es-flow-snapshot`](crates/cqrs-es-flow-snapshot) | Snapshot policy, `#[derive(Snapshot)]`, differential replay and an optional in-memory repository |
 | [`postgres-es-flow`](crates/postgres-es-flow) | Postgres backend: capture trigger, gap-safe log reader, `PgFlowStore`, `PgTx` |
+| [`nats-es-flow`](crates/nats-es-flow) | JetStream publisher and durable pull consumer for transactional messaging |
 | [`examples/checkout`](examples/checkout) | The end-to-end example (not published) |
 
 For implementation details, see the [architecture guide](docs/architecture.md).
 The core crate also covers
 [read-your-writes queries](crates/cqrs-es-flow/README.md#reading-your-writes).
+
+## Transactional messaging
+
+Derive `Message` on public payloads and `MessageRegistry` on an enum of contracts.
+Map private events with `#[outbox]` and `#[publish]`, then dispatch incoming payloads
+with `#[inbox]` and `#[consume]`.
+The [messaging API](crates/cqrs-es-flow/src/messaging.rs) runs independently of the broker.
+The [Postgres implementation](crates/postgres-es-flow/src/messaging.rs) stages publications
+with a checkpoint and commits incoming effects with duplicate detection. The optional
+[JetStream guide](crates/nats-es-flow/README.md) shows the whole path and how to add a transport.
+These tables are separate from cross-shard workflow commands.
 
 ## Feature flags
 
@@ -112,7 +124,7 @@ The core `cqrs-es-flow` crate has these features.
 
 | Feature | Default | Enables |
 |---|---|---|
-| `macros` | yes | Re-exports for `workflow`, `event_handler`, and the `Deadline`, `Command`, and `DomainEvent` derives |
+| `macros` | yes | Re-exports `workflow`, `event_handler`, `inbox`, `outbox`, and the `Message`, `MessageRegistry`, `Deadline`, `Command` and `DomainEvent` derives |
 | `mem` | yes | `MemFlowStore` / `MemEventStore`, an in-memory backend for tests |
 | `testing` | yes | `testing::WorkflowTest` (implies `mem`) |
 | `conformance` | no | The backend conformance suite (`conformance_tests!`), for store authors |

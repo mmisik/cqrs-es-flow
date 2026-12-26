@@ -70,6 +70,7 @@ pub fn log_event<A: Aggregate>(
     occurred_at: DateTime<Utc>,
 ) -> LogEvent {
     LogEvent {
+        event_id: Some(uuid::Uuid::new_v4()),
         position: LogPosition::new(1, i64::try_from(sequence).unwrap_or(i64::MAX)),
         aggregate_type: A::TYPE.to_owned(),
         aggregate_id: aggregate_id.to_owned(),

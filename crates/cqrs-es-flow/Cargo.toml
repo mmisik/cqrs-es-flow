@@ -14,7 +14,7 @@ include = ["src/**/*", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [features]
 default = ["macros", "mem", "testing"]
-## Re-export `#[workflow]`, `#[event_handler]`, `#[derive(Deadline)]` and `#[derive(DomainEvent)]`.
+## Re-export the workflow, event handler, messaging, command, deadline and event macros.
 macros = ["dep:cqrs-es-flow-macros", "dep:cqrs-es-flow-derive"]
 ## In-memory store for tests and examples.
 mem = []

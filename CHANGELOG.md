@@ -4,11 +4,22 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-The five workspace libraries share a version and are released together.
+The workspace libraries share a version and are released together.
 
 ## [Unreleased]
 
 ### Added
+
+* [Transactional messaging](crates/nats-es-flow/README.md) adds broker-independent
+  inbox, outbox and delivery traits, `Message` and `MessageRegistry` derives,
+  `#[outbox]` and `#[inbox]` handlers, optional Postgres tables and a JetStream
+  adapter in `nats-es-flow`. `#[outbox]` checks its registry at compile time and can
+  record and skip malformed events with `malformed = record`.
+* `ContractRegistry::with_codec` lets the outbox keep an application's
+  [existing wire format](crates/nats-es-flow/README.md#keep-an-existing-wire-format).
+  `Envelope::event` gives the codec the source aggregate, sequence, time and metadata.
+  The default bytes are unchanged and the inbox accepts only the default format.
+* `LogEvent::payload_as` deserializes the raw payload.
 
 * [Transfer retirement](crates/postgres-es-flow/README.md#retiring-transfer-artifacts)
   adds a dry run, retention checks, retryable cleanup by transfer UUID and
