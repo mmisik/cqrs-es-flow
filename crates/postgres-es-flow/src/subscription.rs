@@ -149,7 +149,11 @@ impl TxOps for PgTx {
         &'a mut self,
         violation: &'a cqrs_es_flow::messaging::Violation<'a>,
     ) -> BoxFuture<'a, Result<(), FlowError>> {
-        Box::pin(crate::messaging::record_violation(self.sqlx(), violation))
+        Box::pin(async move {
+            crate::messaging::record_violation(self.sqlx(), violation)
+                .await
+                .map(|_| ())
+        })
     }
 }
 

@@ -59,7 +59,8 @@ pub enum Checkout {
 ### Run it
 
 With Rust 1.88 or later, run the demo from the repository root. The in-memory version advances a
-test clock and prints the events for the paid and unpaid orders.
+test clock and prints the events for a paid order, an unpaid one, and one that only the 24-hour
+deadline can finish.
 
 ```sh
 cargo run -p checkout -- --mem
@@ -68,6 +69,8 @@ cargo run -p checkout -- --mem
 ```text
 order-a: Placed -> StockReserved -> Confirmed
 order-b: Placed -> StockReserved -> Cancelled
+order-c after 23 h: Placed
+order-c after 24 h: Placed -> Expired
 ```
 
 Run against PostgreSQL to see `ask_after` read each order summary after placement and the worker
@@ -79,9 +82,10 @@ docker compose up -d --wait
 cargo run -p checkout
 ```
 
-The example also tests early payments, payment events that wake a sleeping workflow, and the
-expiry deadline with a manual clock. See the [checkout guide](examples/checkout/README.md) and
-[in-memory tests](examples/checkout/tests/mem.rs).
+Next, run `cargo run -p checkout --example recovery` without a database. The payment commits,
+its response is lost, and the result broker goes offline. Watch the handler recover the capture
+and replay the receipt. The [checkout walkthrough](examples/checkout/README.md#choose-a-level)
+continues with PostgreSQL outbox repair, worker health, JetStream and two-primary checkout.
 
 ## Add it to a Postgres application
 

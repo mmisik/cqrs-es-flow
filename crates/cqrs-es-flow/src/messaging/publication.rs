@@ -107,12 +107,12 @@ pub struct Record {
 pub trait ViolationStore: Send + Sync {
     /// Caller-owned transaction.
     type Connection: Send;
-    /// Record metadata only.
+    /// Record metadata only. Returns `true` if inserted, `false` if already present.
     fn record(
         &self,
         conn: &mut Self::Connection,
         violation: Violation<'_>,
-    ) -> impl Future<Output = Result<(), BoxError>> + Send;
+    ) -> impl Future<Output = Result<bool, BoxError>> + Send;
     /// Bounded operator query.
     fn list(
         &self,
@@ -125,6 +125,14 @@ pub trait ViolationStore: Send + Sync {
         conn: &mut Self::Connection,
         id: i64,
     ) -> impl Future<Output = Result<Option<Record>, BoxError>> + Send;
+    /// Serialize ordered repair decisions for this subscription and aggregate within
+    /// the caller's transaction before inspecting source events or successors.
+    fn lock_aggregate(
+        &self,
+        conn: &mut Self::Connection,
+        record: &Record,
+        subscription: &str,
+    ) -> impl Future<Output = Result<(), BoxError>> + Send;
     /// Reload the source to verify identity, erasure and current translation.
     fn source(
         &self,
@@ -141,7 +149,8 @@ pub trait ViolationStore: Send + Sync {
     /// Page this aggregate in ascending sequence after the exclusive cursor.
     /// Exclude open and dismissed violations for this subscription only.
     /// Keep repaired events. On Unknown, retranslate until exhausted and
-    /// refuse any successor facts or erased events. Propagate lookup failures.
+    /// refuse any successor facts, erased events, or invalid translations.
+    /// Propagate lookup failures.
     fn later_events(
         &self,
         conn: &mut Self::Connection,
@@ -215,12 +224,12 @@ impl Facts {
         if source.trim().is_empty()
             || entries.is_empty()
             || limit == 0
-            || entries.iter().enumerate().any(|(i, e)| {
-                e.kind.is_empty()
-                    || e.version == 0
-                    || entries[..i]
+            || entries.iter().enumerate().any(|(index, entry)| {
+                entry.kind.is_empty()
+                    || entry.version == 0
+                    || entries[..index]
                         .iter()
-                        .any(|p| p.kind == e.kind && p.version == e.version)
+                        .any(|prior| prior.kind == entry.kind && prior.version == entry.version)
             })
         {
             return Err("invalid facts registration".into());
@@ -235,29 +244,30 @@ impl Facts {
     fn entry(&self, kind: &str, version: u16) -> Option<&Entry> {
         self.entries
             .iter()
-            .find(|e| e.kind == kind && e.version == version)
+            .find(|entry| entry.kind == kind && entry.version == version)
     }
 }
 impl Registry for Facts {
-    fn accepts(&self, m: &Envelope) -> bool {
-        m.source == self.source
+    fn accepts(&self, envelope: &Envelope) -> bool {
+        envelope.source == self.source
             && self
-                .entry(&m.kind, m.version)
-                .is_some_and(|e| (e.accepts)(m))
+                .entry(&envelope.kind, envelope.version)
+                .is_some_and(|entry| (entry.accepts)(envelope))
     }
     fn codec(&self) -> Codec {
         self.codec
     }
 }
 impl FactRegistry for Facts {
-    fn ordered(&self, m: &Envelope) -> bool {
-        self.entry(&m.kind, m.version).is_some_and(|e| e.ordered)
+    fn ordered(&self, envelope: &Envelope) -> bool {
+        self.entry(&envelope.kind, envelope.version)
+            .is_some_and(|entry| entry.ordered)
     }
     fn prepare(&self, event: &LogEvent, index: usize, draft: Draft) -> Result<Envelope, MapError> {
         let entry = self
             .entry(draft.kind, draft.version)
             .ok_or(MapError::Malformed("unknown_fact"))?;
-        let m = (entry.build)(
+        let envelope = (entry.build)(
             &self.source,
             event,
             index
@@ -265,12 +275,12 @@ impl FactRegistry for Facts {
                 .map_err(|_| MapError::Malformed("too_many_facts"))?,
             draft,
         )?;
-        let bytes =
-            encode_checked(self, &m).map_err(|_| MapError::Failed("fact codec failed".into()))?;
+        let bytes = encode_checked(self, &envelope)
+            .map_err(|_| MapError::Failed("fact codec failed".into()))?;
         if bytes.len() > self.limit {
             return Err(MapError::Malformed("oversized"));
         }
-        Ok(m)
+        Ok(envelope)
     }
 }
 /// One deterministic translation, shared by live subscriptions and repair.
@@ -295,30 +305,37 @@ impl<M: Mapping, R: FactRegistry> Translator<M, R> {
     /// Inspect names before decoding. Do not expose application error details.
     pub async fn translate(
         &self,
-        c: &mut M::Connection,
-        e: &LogEvent,
+        conn: &mut M::Connection,
+        event: &LogEvent,
     ) -> Result<Translation, BoxError> {
-        if !self.mapping.filter().matches(e) {
+        if !self.mapping.filter().matches(event) {
             return Ok(Translation::Nothing("filtered"));
         }
-        if e.erased {
+        if event.erased {
             return Ok(Translation::Erased);
         }
-        let Some(public) = self.mapping.public(&e.aggregate_type, &e.event_type) else {
+        let Some(public) = self
+            .mapping
+            .public(&event.aggregate_type, &event.event_type)
+        else {
             return Ok(Translation::Nothing("private"));
         };
-        let mapped = self.mapping.map(public, e, c).await.and_then(|m| match m {
-            Mapped::Nothing(reason) if !reason.is_empty() => Ok(Translation::Nothing(reason)),
-            Mapped::Facts(v) if !v.is_empty() => v
-                .into_iter()
-                .enumerate()
-                .map(|(i, d)| self.facts.prepare(e, i, d))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Translation::Facts),
-            _ => Err(MapError::Malformed("empty_mapping")),
-        });
+        let mapped = self
+            .mapping
+            .map(public, event, conn)
+            .await
+            .and_then(|mapped| match mapped {
+                Mapped::Nothing(reason) if !reason.is_empty() => Ok(Translation::Nothing(reason)),
+                Mapped::Facts(drafts) if !drafts.is_empty() => drafts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, draft)| self.facts.prepare(event, index, draft))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Translation::Facts),
+                _ => Err(MapError::Malformed("empty_mapping")),
+            });
         match mapped {
-            Ok(t) => Ok(t),
+            Ok(translation) => Ok(translation),
             Err(MapError::Malformed(code)) => Ok(Translation::Invalid(code)),
             Err(MapError::Failed(_)) => Err("translation unavailable".into()),
         }
@@ -326,7 +343,7 @@ impl<M: Mapping, R: FactRegistry> Translator<M, R> {
     /// Resolve a locked row to a complete publication plan. Caller owns commit.
     pub async fn plan(
         &self,
-        c: &mut M::Connection,
+        conn: &mut M::Connection,
         store: &impl ViolationStore<Connection = M::Connection>,
         row: &Record,
     ) -> Result<Result<Vec<Envelope>, Refusal>, BoxError> {
@@ -336,37 +353,38 @@ impl<M: Mapping, R: FactRegistry> Translator<M, R> {
         if row.subscription.as_deref() != Some(M::SUBSCRIPTION) {
             return Ok(Err(Refusal::Subscription));
         }
-        let Some(e) = store.source(c, row).await? else {
+        store.lock_aggregate(conn, row, M::SUBSCRIPTION).await?;
+        let Some(event) = store.source(conn, row).await? else {
             return Ok(Err(Refusal::Missing));
         };
         if row.event_id.is_none()
-            || e.event_id != row.event_id
-            || e.aggregate_type != row.aggregate_type
-            || e.aggregate_id != row.aggregate_id
-            || e.sequence != row.sequence
-            || e.event_type != row.event_type
+            || event.event_id != row.event_id
+            || event.aggregate_type != row.aggregate_type
+            || event.aggregate_id != row.aggregate_id
+            || event.sequence != row.sequence
+            || event.event_type != row.event_type
         {
             return Ok(Err(Refusal::Mismatch));
         }
-        let facts = match self.translate(c, &e).await? {
-            Translation::Facts(v) => v,
+        let facts = match self.translate(conn, &event).await? {
+            Translation::Facts(facts) => facts,
             Translation::Erased => return Ok(Err(Refusal::Erased)),
-            Translation::Invalid(_) => return Ok(Err(Refusal::Malformed)),
-            Translation::Nothing(_) => return Ok(Err(Refusal::NoFact)),
+            Translation::Invalid(code) => return Ok(Err(Refusal::Malformed(code))),
+            Translation::Nothing(reason) => return Ok(Err(Refusal::NoFact(reason))),
         };
         let mut scan = false;
-        for fact in facts.iter().filter(|f| self.facts.ordered(f)) {
-            match store.later_fact(c, row, fact).await? {
+        for fact in facts.iter().filter(|fact| self.facts.ordered(fact)) {
+            match store.later_fact(conn, row, fact).await? {
                 LaterFact::Published => return Ok(Err(Refusal::Superseded)),
                 LaterFact::Unknown => scan = true,
                 LaterFact::NotPublished => {}
             }
         }
         if scan {
-            let mut after = e.sequence;
+            let mut after = event.sequence;
             loop {
                 let page = store
-                    .later_events(c, row, M::SUBSCRIPTION, after, 128)
+                    .later_events(conn, row, M::SUBSCRIPTION, after, 128)
                     .await?;
                 if page.is_empty() {
                     break;
@@ -377,8 +395,8 @@ impl<M: Mapping, R: FactRegistry> Translator<M, R> {
                     }
                     after = later.sequence;
                     if matches!(
-                        self.translate(c, &later).await?,
-                        Translation::Facts(_) | Translation::Erased
+                        self.translate(conn, &later).await?,
+                        Translation::Facts(_) | Translation::Erased | Translation::Invalid(_)
                     ) {
                         return Ok(Err(Refusal::Superseded));
                     }
@@ -401,10 +419,10 @@ pub enum Refusal {
     Mismatch,
     /// Source was erased.
     Erased,
-    /// Still invalid.
-    Malformed,
-    /// No public output.
-    NoFact,
+    /// Still invalid, carrying the bounded safe reason code.
+    Malformed(&'static str),
+    /// No public output, carrying the bounded safe reason code.
+    NoFact(&'static str),
     /// Repair could publish out of order.
     Superseded,
 }

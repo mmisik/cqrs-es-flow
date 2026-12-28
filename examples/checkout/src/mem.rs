@@ -10,7 +10,7 @@ use cqrs_es::{AggregateError, CqrsFramework};
 use cqrs_es_flow::worker::TickReport;
 use cqrs_es_flow::{Clock, FlowError, Handle, ManualClock, MemEventStore, MemFlowStore, Worker};
 
-use crate::app::{Settings, configure};
+use crate::app::{Settings, configure, configure_expiry};
 use crate::domain::{Order, OrderCommand, OrderError, Payment, PaymentCommand, PaymentError};
 
 /// The command side of an aggregate on the in-memory store.
@@ -26,30 +26,44 @@ pub struct MemApp {
     pub orders: MemCqrs<Order>,
     /// Command side of `Payment`.
     pub payments: MemCqrs<Payment>,
-    /// The worker, with the checkout registered (no projection: it needs Postgres).
+    /// Clone this store for recovery. A fresh event_store() has its own aggregate history.
+    pub payment_events: MemEventStore<Payment>,
+    /// The worker (no projection: it needs Postgres).
     pub worker: Worker,
 }
 
 impl MemApp {
     /// An application with `settings`.
     pub fn new(settings: Settings) -> Result<Self, FlowError> {
+        Self::build(settings, true)
+    }
+
+    /// The same application with the checkout workflow switched off. Nobody works on an order,
+    /// so only the expiry deadline can finish it.
+    pub fn expiry_only(settings: Settings) -> Result<Self, FlowError> {
+        Self::build(settings, false)
+    }
+
+    fn build(settings: Settings, checkout: bool) -> Result<Self, FlowError> {
         let clock = ManualClock::default();
         let store = MemFlowStore::with_clock(clock.clone());
         let orders = Arc::new(CqrsFramework::new(store.event_store::<Order>(), vec![], ()));
         let payment_events = store.event_store::<Payment>();
         let payments = Arc::new(CqrsFramework::new(payment_events.clone(), vec![], ()));
-        let worker = configure(
-            Worker::builder(store.clone()).clock(clock.clone()),
-            Handle::new(orders.clone()),
-            Arc::new(payment_events),
-            settings,
-        )
+        let builder = Worker::builder(store.clone()).clock(clock.clone());
+        let handle = Handle::new(orders.clone());
+        let worker = if checkout {
+            configure(builder, handle, Arc::new(payment_events.clone()), settings)
+        } else {
+            configure_expiry(builder, handle, settings.expire_after)
+        }
         .build()?;
         Ok(Self {
             clock,
             store,
             orders,
             payments,
+            payment_events,
             worker,
         })
     }

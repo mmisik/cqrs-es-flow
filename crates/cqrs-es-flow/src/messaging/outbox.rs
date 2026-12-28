@@ -1,4 +1,7 @@
-use super::{BoxError, Envelope, Message, Registry};
+use super::{
+    BoxError, Envelope, Message, Registry,
+    observation::{Event, NoopObserver, Observe},
+};
 use crate::{EventHandlerError, FlowError, FlowTx, LogEvent, RetryPolicy};
 use std::{future::Future, time::Duration};
 use uuid::Uuid;
@@ -145,40 +148,35 @@ pub async fn publish_one(
     lease: Duration,
     retry: &RetryPolicy,
 ) -> Result<PublishOutcome, FlowError> {
-    publish_one_observed(store, publisher, registry, lease, retry, &NoObservation).await
+    publish_one_observed(store, publisher, registry, lease, retry, &NoopObserver).await
 }
 
-struct NoObservation;
-impl super::observation::Observe for NoObservation {
-    fn event(&self, _: super::observation::Event<'_>) {}
-}
-
-/// As [`publish_one`], reporting broker failures independently of retry storage.
+/// As [`publish_one`], reporting broker failures and claim losses independently of retry storage.
 pub async fn publish_one_observed(
     store: &impl Relay,
     publisher: &impl Publisher,
     registry: &impl Registry,
     lease: Duration,
     retry: &RetryPolicy,
-    observer: &impl super::observation::Observe,
+    observer: &(impl Observe + ?Sized),
 ) -> Result<PublishOutcome, FlowError> {
     let Some(claim) = store.claim(lease).await? else {
         return Ok(PublishOutcome::Idle);
     };
-    let message = registry.codec().decode(&claim.bytes).filter(|m| {
-        m.id == claim.message_id
-            && m.logical_id == claim.logical_id
-            && m.valid_header()
-            && registry.accepts(m)
+    let message = registry.codec().decode(&claim.bytes).filter(|decoded| {
+        decoded.id == claim.message_id
+            && decoded.logical_id == claim.logical_id
+            && decoded.valid_header()
+            && registry.accepts(decoded)
     });
     let (outcome, delay) = match message {
-        Some(m) => match publisher
-            .publish(&m.route, claim.logical_id, &claim.bytes)
+        Some(decoded) => match publisher
+            .publish(&decoded.route, claim.logical_id, &claim.bytes)
             .await
         {
             Ok(()) => (PublishOutcome::Published, None),
             Err(error) => {
-                observer.publish_failed();
+                observer.event(Event::PublishFailed);
                 (
                     PublishOutcome::Retry(error),
                     Some(retry.backoff(claim.attempt)),
@@ -187,7 +185,12 @@ pub async fn publish_one_observed(
         },
         None => (PublishOutcome::Invalid, Some(retry.cap)),
     };
-    store.finish(&claim, delay).await?;
+    if let Err(error) = store.finish(&claim, delay).await {
+        if matches!(error, FlowError::ClaimLost) {
+            observer.event(Event::ClaimLost);
+        }
+        return Err(error);
+    }
     Ok(outcome)
 }
 

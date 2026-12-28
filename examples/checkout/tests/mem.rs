@@ -8,15 +8,11 @@
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
 
 use checkout::app::Settings;
-use checkout::deadline::{ExpiryScheduler, order_expiry_owner};
-use checkout::domain::{Order, OrderCommand, PaymentCommand, payment_id};
+use checkout::domain::{PaymentCommand, payment_id};
 use checkout::mem::MemApp;
 use chrono::Duration;
-use cqrs_es::CqrsFramework;
 use cqrs_es_flow::store::FlowStore;
 use cqrs_es_flow::store::{DeadlineStatus, WorkflowStatus};
-use cqrs_es_flow::{Handle, ManualClock, MemFlowStore, Worker};
-use std::sync::Arc;
 
 fn app() -> MemApp {
     MemApp::new(Settings::default()).unwrap()
@@ -121,37 +117,20 @@ async fn running_the_worker_again_changes_nothing() {
 #[tokio::test]
 async fn the_expiry_deadline_expires_an_order_nobody_is_working_on() {
     // A deployment with the checkout workflow switched off: only the expiry pieces run.
-    let clock = ManualClock::default();
-    let store = MemFlowStore::with_clock(clock.clone());
-    let orders = Arc::new(CqrsFramework::new(store.event_store::<Order>(), vec![], ()));
-    let worker = Worker::builder(store.clone())
-        .clock(clock.clone())
-        .typed_event_handler::<Order, _>(ExpiryScheduler {
-            expire_after: Duration::hours(24),
-        })
-        .deadline_owner(order_expiry_owner(Handle::new(orders.clone())))
-        .build()
-        .unwrap();
+    let app = MemApp::expiry_only(Settings::default()).unwrap();
+    app.place("o-5", 100).await.unwrap();
+    app.settle().await.unwrap();
 
-    let place = OrderCommand::Place {
-        order_id: "o-5".to_owned(),
-        customer: "ada".to_owned(),
-        total_cents: 100,
-    };
-    orders.execute("o-5", place).await.unwrap();
-    worker.run_once().await.unwrap();
+    app.advance(Duration::hours(23));
+    app.settle().await.unwrap();
+    assert_eq!(app.order_events("o-5"), ["Placed"], "not due yet");
 
-    clock.advance(std::time::Duration::from_secs(23 * 3600));
-    worker.run_once().await.unwrap();
-    assert_eq!(store.log().len(), 1, "not due yet");
-
-    clock.advance(std::time::Duration::from_secs(2 * 3600));
-    let report = worker.run_once().await.unwrap();
+    app.advance(Duration::hours(2));
+    let report = app.settle().await.unwrap();
 
     assert_eq!(report.deliveries, 1);
-    let types: Vec<_> = store.log().into_iter().map(|e| e.event_type).collect();
-    assert_eq!(types, ["Placed", "Expired"]);
-    assert!(store.log()[1].metadata_str("flow.command_id").is_some());
+    assert_eq!(app.order_events("o-5"), ["Placed", "Expired"]);
+    assert!(app.store.log()[1].metadata_str("flow.command_id").is_some());
 }
 
 /// Review finding P2-1. The customer pays before the checkout has even reserved the stock (the

@@ -242,7 +242,7 @@ async fn demo(pool: PgPool, js: jetstream::Context) -> Result<(), BoxError> {
                 .await
         },
     );
-    let supervisor = workers.run(stop.clone(), Arc::new(|| {}), &Metrics);
+    let supervisor = workers.run(stop.clone(), |_| Arc::new(|| {}), &Metrics);
     let scenario = async {
         let id = Uuid::new_v4();
         let command = |id| -> Result<Vec<u8>, BoxError> {
@@ -346,10 +346,11 @@ async fn demo(pool: PgPool, js: jetstream::Context) -> Result<(), BoxError> {
         publisher.apply(&mut c, &event).await?;
         let row = pg.list(true, 1).await?.pop().ok_or("missing violation")?;
         publisher.translator.mapping.0.store(false, SeqCst);
-        publisher
+        let repaired = publisher
             .resolve(&mut c, row.id, Resolution::Repaired, "mapping enabled")
             .await?
-            .map_err(|_| "repair refused")?;
+            .map_err(|refusal| format!("repair refused: {refusal:?}"))?;
+        assert_eq!(repaired, 1);
         publisher.apply(&mut c, &event).await?;
         let settings = Settings::default();
         assert_eq!(

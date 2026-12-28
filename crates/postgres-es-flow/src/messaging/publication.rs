@@ -1,11 +1,37 @@
 //! Transactional publication and operator actions.
 use super::{PgMessaging, PgOutbox};
 use cqrs_es_flow::{
-    EventHandler, EventHandlerError, Filter, FlowTx, LogEvent, LogPosition,
+    EventHandler, EventHandlerError, Filter, FlowError, FlowTx, LogEvent, LogPosition,
     messaging::{BoxError, Envelope, Outbox, Registry, Violation, publication::*},
 };
-use sqlx::{Connection, PgConnection, PgPool, Row, postgres::PgRow};
+use sha2::{Digest, Sha256};
+use sqlx::{
+    Connection, Database, PgConnection, PgPool, Postgres, Row, TransactionManager, postgres::PgRow,
+};
 use std::time::Duration;
+
+fn repair_lock_key(subscription: &str, aggregate_type: &str, aggregate_id: &str) -> i64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"cqrs_es_flow:ordered_repair:v1");
+    for part in [subscription, aggregate_type, aggregate_id] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes)
+}
+
+async fn require_read_committed(conn: &mut PgConnection) -> Result<(), BoxError> {
+    let isolation: String = sqlx::query_scalar("SELECT current_setting('transaction_isolation')")
+        .fetch_one(conn)
+        .await?;
+    if isolation != "read committed" {
+        return Err("ordered repair requires READ COMMITTED isolation".into());
+    }
+    Ok(())
+}
 
 const LOG_EVENT: &str =
     "SELECT l.tx::text AS tx, l.position, l.aggregate_type, l.aggregate_id, l.sequence,
@@ -37,38 +63,45 @@ fn log_event(row: &PgRow) -> Result<LogEvent, sqlx::Error> {
     .with_erased(row.try_get("erased")?))
 }
 
-fn record(r: &PgRow) -> Result<Record, BoxError> {
-    let resolution = match r.try_get::<Option<&str>, _>("resolution")? {
+fn record(row: &PgRow) -> Result<Record, BoxError> {
+    let resolution = match row.try_get::<Option<&str>, _>("resolution")? {
         None => None,
-        Some(s) => Some((
-            match s {
+        Some(resolution_name) => Some((
+            match resolution_name {
                 "repaired" => Resolution::Repaired,
                 "dismissed" => Resolution::Dismissed,
                 _ => return Err("unknown resolution".into()),
             },
-            r.try_get("resolved_at")?,
-            r.try_get("resolution_reason")?,
+            row.try_get("resolved_at")?,
+            row.try_get("resolution_reason")?,
         )),
     };
     Ok(Record {
-        id: r.try_get("id")?,
-        subscription: r.try_get("subscription")?,
-        event_id: r.try_get("event_id")?,
-        aggregate_type: r.try_get("aggregate_type")?,
-        aggregate_id: r.try_get("aggregate_id")?,
-        sequence: r.try_get::<i64, _>("sequence")?.try_into()?,
-        event_type: r.try_get("event_type")?,
-        reason: r.try_get("reason")?,
-        detected_at: r.try_get("recorded_at")?,
+        id: row.try_get("id")?,
+        subscription: row.try_get("subscription")?,
+        event_id: row.try_get("event_id")?,
+        aggregate_type: row.try_get("aggregate_type")?,
+        aggregate_id: row.try_get("aggregate_id")?,
+        sequence: row.try_get::<i64, _>("sequence")?.try_into()?,
+        event_type: row.try_get("event_type")?,
+        reason: row.try_get("reason")?,
+        detected_at: row.try_get("recorded_at")?,
         resolution,
     })
 }
+
 impl ViolationStore for PgMessaging {
     type Connection = PgConnection;
-    async fn record(&self, c: &mut PgConnection, v: Violation<'_>) -> Result<(), BoxError> {
-        Ok(super::record_violation(c, &v).await?)
+
+    async fn record(
+        &self,
+        conn: &mut PgConnection,
+        violation: Violation<'_>,
+    ) -> Result<bool, BoxError> {
+        Ok(super::record_violation(conn, &violation).await?)
     }
-    async fn list(&self, open: bool, n: u32) -> Result<Vec<Record>, BoxError> {
+
+    async fn list(&self, open_only: bool, limit: u32) -> Result<Vec<Record>, BoxError> {
         sqlx::query(
             "SELECT *
             FROM flow_integration_violations
@@ -76,32 +109,54 @@ impl ViolationStore for PgMessaging {
             ORDER BY id
             LIMIT $2",
         )
-        .bind(open)
-        .bind(n as i64)
+        .bind(open_only)
+        .bind(i64::from(limit))
         .fetch_all(&self.0)
         .await?
         .iter()
         .map(record)
         .collect()
     }
-    async fn lock(&self, c: &mut PgConnection, id: i64) -> Result<Option<Record>, BoxError> {
+
+    async fn lock(&self, conn: &mut PgConnection, id: i64) -> Result<Option<Record>, BoxError> {
         sqlx::query("SELECT * FROM flow_integration_violations WHERE id=$1 FOR UPDATE")
             .bind(id)
-            .fetch_optional(c)
+            .fetch_optional(conn)
             .await?
             .as_ref()
             .map(record)
             .transpose()
     }
-    async fn source(&self, c: &mut PgConnection, r: &Record) -> Result<Option<LogEvent>, BoxError> {
+
+    async fn lock_aggregate(
+        &self,
+        conn: &mut PgConnection,
+        record: &Record,
+        subscription: &str,
+    ) -> Result<(), BoxError> {
+        require_read_committed(conn).await?;
+        let key = repair_lock_key(subscription, &record.aggregate_type, &record.aggregate_id);
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(key)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+
+    async fn source(
+        &self,
+        conn: &mut PgConnection,
+        record: &Record,
+    ) -> Result<Option<LogEvent>, BoxError> {
         let row = sqlx::query(&format!("{LOG_EVENT} AND l.sequence=$3 FOR SHARE"))
-            .bind(&r.aggregate_type)
-            .bind(&r.aggregate_id)
-            .bind(i64::try_from(r.sequence)?)
-            .fetch_optional(c)
+            .bind(&record.aggregate_type)
+            .bind(&record.aggregate_id)
+            .bind(i64::try_from(record.sequence)?)
+            .fetch_optional(conn)
             .await?;
         Ok(row.as_ref().map(log_event).transpose()?)
     }
+
     async fn later_fact(
         &self,
         _: &mut PgConnection,
@@ -110,31 +165,44 @@ impl ViolationStore for PgMessaging {
     ) -> Result<LaterFact, BoxError> {
         Ok(LaterFact::Unknown)
     }
+
     async fn later_events(
         &self,
-        c: &mut PgConnection,
-        r: &Record,
+        conn: &mut PgConnection,
+        record: &Record,
         subscription: &str,
         after: u64,
-        n: u32,
+        limit: u32,
     ) -> Result<Vec<LogEvent>, BoxError> {
-        let rows=sqlx::query(&format!("{LOG_EVENT} AND l.sequence>$3 AND NOT EXISTS (SELECT FROM flow_integration_violations v WHERE v.subscription=$4 AND v.event_id=l.event_id AND v.resolution IS DISTINCT FROM 'repaired') ORDER BY l.sequence LIMIT $5"))
-        .bind(&r.aggregate_type)
-            .bind(&r.aggregate_id)
-            .bind(i64::try_from(after)?)
-            .bind(subscription)
-            .bind(n as i64)
-            .fetch_all(c).await?;
+        let rows = sqlx::query(&format!(
+            "{LOG_EVENT} AND l.sequence>$3
+            AND NOT EXISTS (
+                SELECT FROM flow_integration_violations v
+                WHERE v.subscription=$4
+                  AND v.event_id=l.event_id
+                  AND v.resolution IS DISTINCT FROM 'repaired'
+            )
+            ORDER BY l.sequence
+            LIMIT $5"
+        ))
+        .bind(&record.aggregate_type)
+        .bind(&record.aggregate_id)
+        .bind(i64::try_from(after)?)
+        .bind(subscription)
+        .bind(i64::from(limit))
+        .fetch_all(conn)
+        .await?;
         Ok(rows.iter().map(log_event).collect::<Result<_, _>>()?)
     }
+
     async fn resolve(
         &self,
-        c: &mut PgConnection,
+        conn: &mut PgConnection,
         id: i64,
-        res: Resolution,
+        resolution: Resolution,
         reason: &str,
     ) -> Result<(), BoxError> {
-        let name = match res {
+        let resolution_name = match resolution {
             Resolution::Repaired => "repaired",
             Resolution::Dismissed => "dismissed",
         };
@@ -144,9 +212,9 @@ impl ViolationStore for PgMessaging {
             WHERE id=$1 AND resolution IS NULL",
         )
         .bind(id)
-        .bind(name)
+        .bind(resolution_name)
         .bind(reason)
-        .execute(c)
+        .execute(conn)
         .await?
         .rows_affected()
             != 1
@@ -156,6 +224,7 @@ impl ViolationStore for PgMessaging {
         Ok(())
     }
 }
+
 /// One publication definition for checkpoint, drain and repair.
 pub struct Publication<M, R, V = PgMessaging> {
     /// Mapping and contract list.
@@ -163,66 +232,110 @@ pub struct Publication<M, R, V = PgMessaging> {
     /// Violation history in the same database.
     pub store: V,
 }
+
 impl<
     M: Mapping<Connection = PgConnection>,
     R: FactRegistry + Registry,
     V: ViolationStore<Connection = PgConnection>,
 > Publication<M, R, V>
 {
-    async fn stage(&self, c: &mut PgConnection, facts: &[Envelope]) -> Result<(), BoxError> {
-        let mut tx = c.begin().await?;
-        for m in facts {
-            PgOutbox(&mut tx)
-                .stage(&self.translator.facts, m)
-                .await
-                .map_err(|_| "fact stage failed")?
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-    /// Apply inside the caller's checkpoint transaction.
-    pub async fn apply(&self, c: &mut PgConnection, e: &LogEvent) -> Result<(), BoxError> {
-        match self.translator.translate(c, e).await? {
-            Translation::Facts(v) => self.stage(c, &v).await?,
-            Translation::Invalid(reason) => {
-                self.store
-                    .record(c, Violation::mapped(M::SUBSCRIPTION, e, reason))
-                    .await?
+    async fn stage(&self, conn: &mut PgConnection, facts: &[Envelope]) -> Result<(), BoxError> {
+        let mut tx = conn.begin().await.map_err(|_| "fact stage begin failed")?;
+        for fact in facts {
+            if let Err(error) = PgOutbox(&mut tx).stage(&self.translator.facts, fact).await {
+                let reason = match error {
+                    FlowError::Invalid(message)
+                        if matches!(
+                            message.as_str(),
+                            "unregistered or invalid message"
+                                | "codec does not preserve the message"
+                                | "outbox identity conflict"
+                        ) =>
+                    {
+                        message
+                    }
+                    FlowError::Invalid(_) => "fact stage rejected".into(),
+                    FlowError::Storage(_) => "fact stage storage failed".into(),
+                    FlowError::Serde(_) => "fact stage serialization failed".into(),
+                    _ => "fact stage failed".into(),
+                };
+                return Err(reason.into());
             }
-            _ => {}
+        }
+        tx.commit().await.map_err(|_| "fact stage commit failed")?;
+        Ok(())
+    }
+
+    /// Apply inside the caller's checkpoint transaction.
+    pub async fn apply(&self, conn: &mut PgConnection, event: &LogEvent) -> Result<(), BoxError> {
+        match self.translator.translate(conn, event).await? {
+            Translation::Facts(facts) => self.stage(conn, &facts).await?,
+            Translation::Invalid(reason) => {
+                if self
+                    .store
+                    .record(conn, Violation::mapped(M::SUBSCRIPTION, event, reason))
+                    .await
+                    .map_err(|_| "violation record failed")?
+                {
+                    tracing::error!(
+                        subscription = M::SUBSCRIPTION,
+                        aggregate_type = %event.aggregate_type,
+                        sequence = event.sequence,
+                        event_type = %event.event_type,
+                        reason,
+                        "public event skipped, no fact published"
+                    );
+                }
+            }
+            Translation::Nothing(_) | Translation::Erased => {}
         }
         Ok(())
     }
+
     /// Repair or dismiss an open violation. Lock, stage and resolve atomically.
     pub async fn resolve(
         &self,
-        c: &mut PgConnection,
+        conn: &mut PgConnection,
         id: i64,
         action: Resolution,
         reason: &str,
-    ) -> Result<Result<(), Refusal>, BoxError> {
+    ) -> Result<Result<usize, Refusal>, BoxError> {
         let reason = reason.trim();
         if !(1..=500).contains(&reason.chars().count()) || reason.contains('\0') {
             return Err("invalid resolution reason".into());
         }
-        let mut tx = c.begin().await?;
+        let outer_tx = <Postgres as Database>::TransactionManager::get_transaction_depth(conn) > 0;
+        let mut tx = conn.begin().await?;
+        if !outer_tx {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *tx)
+                .await?;
+        } else if matches!(action, Resolution::Repaired) {
+            require_read_committed(&mut tx).await?;
+        }
         let Some(row) = self.store.lock(&mut tx, id).await? else {
             return Ok(Err(Refusal::Missing));
         };
         if row.resolution.is_some() {
             return Ok(Err(Refusal::Closed));
         }
-        if matches!(action, Resolution::Repaired) {
+        let staged = if matches!(action, Resolution::Repaired) {
             match self.translator.plan(&mut tx, &self.store, &row).await? {
-                Err(r) => return Ok(Err(r)),
-                Ok(v) => self.stage(&mut tx, &v).await?,
+                Err(refusal) => return Ok(Err(refusal)),
+                Ok(facts) => {
+                    self.stage(&mut tx, &facts).await?;
+                    facts.len()
+                }
             }
-        }
+        } else {
+            0
+        };
         self.store.resolve(&mut tx, id, action, reason).await?;
         tx.commit().await?;
-        Ok(Ok(()))
+        Ok(Ok(staged))
     }
 }
+
 impl<
     M: Mapping<Connection = PgConnection>,
     R: FactRegistry + Registry + 'static,
@@ -230,19 +343,22 @@ impl<
 > EventHandler for Publication<M, R, V>
 {
     const NAME: &'static str = M::SUBSCRIPTION;
+
     fn filter(&self) -> Filter {
         self.translator.mapping.filter()
     }
-    async fn handle(&self, tx: &mut FlowTx<'_>, e: &LogEvent) -> Result<(), EventHandlerError> {
-        let c = tx
+
+    async fn handle(&self, tx: &mut FlowTx<'_>, event: &LogEvent) -> Result<(), EventHandlerError> {
+        let conn = tx
             .backend::<crate::PgTx>()
             .ok_or_else(|| EventHandlerError::Other("expected PostgreSQL".into()))?
             .sqlx();
-        self.apply(c, e)
+        self.apply(conn, event)
             .await
-            .map_err(|_| EventHandlerError::Other("publication failed".into()))
+            .map_err(EventHandlerError::Other)
     }
 }
+
 /// Remove a bounded batch of old acknowledged rows only.
 pub async fn purge_published(pool: &PgPool, age: Duration, limit: u32) -> Result<u64, BoxError> {
     if age.is_zero() || limit == 0 {
@@ -258,24 +374,8 @@ pub async fn purge_published(pool: &PgPool, age: Duration, limit: u32) -> Result
             LIMIT $2 FOR UPDATE SKIP LOCKED)",
     )
     .bind(age.as_secs_f64())
-    .bind(limit as i64)
+    .bind(i64::from(limit))
     .execute(pool)
     .await?
     .rows_affected())
-}
-
-impl cqrs_es_flow::messaging::observation::PublicationHealth for PgMessaging {
-    async fn health(&self) -> Result<(Duration, u64), BoxError> {
-        let (age, open): (f64, i64) = sqlx::query_as(
-            "SELECT coalesce(extract(epoch
-            FROM clock_timestamp()-min(created_at)), 0)::float8, (SELECT count(*)
-            FROM flow_integration_violations
-            WHERE resolution IS NULL)
-            FROM flow_integration_outbox
-            WHERE published_at IS NULL",
-        )
-        .fetch_one(&self.0)
-        .await?;
-        Ok((Duration::try_from_secs_f64(age.max(0.))?, open.try_into()?))
-    }
 }

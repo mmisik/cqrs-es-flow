@@ -263,6 +263,13 @@ pub trait CommandStore: Send + Sync {
         id: Uuid,
         answer: &Answer,
     ) -> impl Future<Output = Result<Write, BoxError>> + Send;
+    /// Open a transaction, finalize and commit before publishing.
+    fn commit(
+        &self,
+        lease: Lease,
+        id: Uuid,
+        answer: &Answer,
+    ) -> impl Future<Output = Result<Write, BoxError>> + Send;
     /// Release pending work and reset consecutive failures.
     fn release(
         &self,
@@ -278,7 +285,8 @@ pub trait CommandStore: Send + Sync {
         delay: Duration,
         limit: u32,
     ) -> impl Future<Output = Result<Write, BoxError>> + Send;
-    /// Bounded scan for unpublished results.
+    /// Bounded fair scan for unpublished results. Repeated sweeps must advance past
+    /// persistently failing rows instead of starving later unpublished results.
     fn sweep(&self, limit: u32)
     -> impl Future<Output = Result<Vec<StoredResult>, BoxError>> + Send;
     /// Mark only after publication. A resend's id may match zero rows, which succeeds.
@@ -289,12 +297,14 @@ pub trait CommandStore: Send + Sync {
         message_id: Uuid,
         hash: [u8; 32],
     ) -> impl Future<Output = Result<Option<String>, BoxError>> + Send;
-    /// Atomically compare poison state, hash and code before resetting retry budget.
+    /// Atomically compare poison state, hash, code and expected redrive generation
+    /// before resetting the retry budget.
     fn redrive(
         &self,
         message_id: Uuid,
         hash: [u8; 32],
         expected_code: &str,
+        expected_generation: u32,
     ) -> impl Future<Output = Result<bool, BoxError>> + Send;
     /// Match archive evidence and inspect recovery eligibility by id.
     fn recovery(

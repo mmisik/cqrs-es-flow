@@ -1,19 +1,33 @@
 //! Typed, payload-free observations shared across adapters.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+
 /// Payload-free observation.
 pub enum Event<'a> {
     /// Current gauge sample, including explicit zeroes.
     Gauge(&'a Gauge, f64),
     /// Command settlement decision, labelled by registered route only.
     Decision(&'static str, super::recoverable::Action),
+    /// Transient command failure, labelled by registered route and safe code only.
+    TransientFailure(&'static str, &'static str),
     /// Confirmed relay work.
     Published,
-    /// Worker stopped unexpectedly.
-    Failed(&'a str),
+    /// One failed broker publish call, even if recording its retry subsequently fails.
+    PublishFailed,
+    /// Outbox relay claim was lost before recording completion or retry.
+    ClaimLost,
     /// Successful result publications.
     Swept(usize),
+    /// Worker stopped unexpectedly.
+    Failed(&'a str),
 }
+
 /// Bounded signal names and dimensions.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Gauge {
     /// Command kind and durable state.
     State(String, String),
@@ -23,37 +37,48 @@ pub enum Gauge {
     Pending(String),
     /// Total expired leases.
     Expired,
+    /// All unpublished outbox rows, including leased or delayed work.
+    Unpublished,
     /// Age of oldest unconfirmed publication.
     OldestUnpublished,
     /// Open translation violations.
     OpenViolations,
+    /// Retained violation rows for one bounded mapping reason.
+    ViolationsRecorded(String),
+    /// Open violation rows for one bounded mapping reason.
+    ViolationsOpen(String),
 }
+
 /// Override to retain application metric names.
 pub trait Observe: Send + Sync {
     /// Called without business data.
     fn event(&self, event: Event<'_>);
-    /// All unpublished rows, including leased or delayed work.
-    fn unpublished(&self, _count: u64) {}
-    /// Retained row counts for one bounded mapping reason, including zero resets.
-    fn violations(&self, _reason: &str, _counts: ViolationCounts) {}
-    /// One failed broker call, even if recording its retry subsequently fails.
-    fn publish_failed(&self) {}
 }
+
+impl<T: Observe + ?Sized> Observe for &T {
+    fn event(&self, event: Event<'_>) {
+        (**self).event(event);
+    }
+}
+
+impl<T: Observe + ?Sized> Observe for Arc<T> {
+    fn event(&self, event: Event<'_>) {
+        (**self).event(event);
+    }
+}
+
+/// No-op observer for tests and callers without metrics.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopObserver;
+
+impl Observe for NoopObserver {
+    fn event(&self, _: Event<'_>) {}
+}
+
 /// Built-in metrics facade.
 pub struct Metrics;
+
 impl Observe for Metrics {
-    fn unpublished(&self, count: u64) {
-        metrics::gauge!("flow_outbox_unpublished").set(count as f64);
-    }
-    fn violations(&self, reason: &str, counts: ViolationCounts) {
-        metrics::gauge!("flow_violations_recorded","reason"=>reason.to_owned())
-            .set(counts.recorded as f64);
-        metrics::gauge!("flow_violations_open_by_reason","reason"=>reason.to_owned())
-            .set(counts.open as f64);
-    }
-    fn publish_failed(&self) {
-        metrics::counter!("flow_publish_failures_total").increment(1);
-    }
     fn event(&self, event: Event<'_>) {
         match event {
             Event::Decision(route, action) => {
@@ -66,28 +91,45 @@ impl Observe for Metrics {
                     Action::SourceViolation => "forbidden",
                     Action::Poisoned => "poisoned",
                 };
-                metrics::counter!("flow_command_decisions_total","route"=>route,"action"=>label)
-                    .increment(1)
+                metrics::counter!("flow_command_decisions_total", "route" => route, "action" => label)
+                    .increment(1);
+            }
+            Event::TransientFailure(route, code) => {
+                metrics::counter!("flow_command_transient_total", "route" => route, "code" => code)
+                    .increment(1);
             }
             Event::Published => metrics::counter!("flow_published_total").increment(1),
-            Event::Swept(n) => metrics::counter!("flow_results_swept_total").increment(n as u64),
-            Event::Failed(worker) => {
-                metrics::counter!("flow_worker_failed_total","worker"=>worker.to_owned())
-                    .increment(1)
+            Event::PublishFailed => metrics::counter!("flow_publish_failures_total").increment(1),
+            Event::ClaimLost => metrics::counter!("flow_outbox_claim_lost_total").increment(1),
+            Event::Swept(count) => {
+                metrics::counter!("flow_results_swept_total").increment(count as u64);
             }
-            Event::Gauge(key, n) => match key {
-                Gauge::State(k, s) => {
-                    metrics::gauge!("flow_inbox_state","kind"=>k.clone(),"state"=>s.clone())
+            Event::Failed(worker) => {
+                metrics::counter!("flow_worker_failed_total", "worker" => worker.to_owned())
+                    .increment(1);
+            }
+            Event::Gauge(gauge, value) => match gauge {
+                Gauge::State(kind, state) => {
+                    metrics::gauge!("flow_inbox_state", "kind" => kind.clone(), "state" => state.clone())
                 }
-                Gauge::Poisoned(k) => metrics::gauge!("flow_inbox_poisoned","kind"=>k.clone()),
-                Gauge::Pending(k) => {
-                    metrics::gauge!("flow_inbox_oldest_pending_seconds","kind"=>k.clone())
+                Gauge::Poisoned(kind) => {
+                    metrics::gauge!("flow_inbox_poisoned", "kind" => kind.clone())
+                }
+                Gauge::Pending(kind) => {
+                    metrics::gauge!("flow_inbox_oldest_pending_seconds", "kind" => kind.clone())
                 }
                 Gauge::Expired => metrics::gauge!("flow_expired_leases"),
+                Gauge::Unpublished => metrics::gauge!("flow_outbox_unpublished"),
                 Gauge::OldestUnpublished => metrics::gauge!("flow_oldest_unpublished_seconds"),
                 Gauge::OpenViolations => metrics::gauge!("flow_violations_open"),
+                Gauge::ViolationsRecorded(reason) => {
+                    metrics::gauge!("flow_violations_recorded", "reason" => reason.clone())
+                }
+                Gauge::ViolationsOpen(reason) => {
+                    metrics::gauge!("flow_violations_open_by_reason", "reason" => reason.clone())
+                }
             }
-            .set(n),
+            .set(value),
         }
     }
 }
@@ -95,14 +137,13 @@ impl Observe for Metrics {
 /// Current publication state. Read both signals before emitting either.
 pub trait PublicationHealth: Sync {
     /// Oldest unpublished age and unresolved violation count, including zeroes.
-    fn health(
-        &self,
-    ) -> impl Future<Output = Result<(std::time::Duration, u64), super::BoxError>> + Send;
+    fn health(&self) -> impl Future<Output = Result<(Duration, u64), super::BoxError>> + Send;
 }
+
 /// Report explicit zeroes after drain or resolution.
 pub async fn refresh_publications(
     store: &impl PublicationHealth,
-    observer: &impl Observe,
+    observer: &(impl Observe + ?Sized),
 ) -> Result<(), super::BoxError> {
     let (age, count) = store.health().await?;
     observer.event(Event::Gauge(&Gauge::OldestUnpublished, age.as_secs_f64()));
@@ -125,12 +166,12 @@ pub struct OutboxSnapshot {
     /// Includes delayed and leased rows.
     pub unpublished: u64,
     /// Zero when drained.
-    pub oldest: std::time::Duration,
+    pub oldest: Duration,
     /// Use a bounded set of mapping codes as keys.
-    pub reasons: std::collections::BTreeMap<String, ViolationCounts>,
+    pub reasons: BTreeMap<String, ViolationCounts>,
 }
 
-/// Detailed companion to [`PublicationHealth`] for adapters supporting per-reason statistics.
+/// Consistent outbox and violation statistics for periodic sampling.
 pub trait OutboxHealth: Sync {
     /// Read all dimensions together. Return an error on incomplete reads.
     fn snapshot(&self) -> impl Future<Output = Result<OutboxSnapshot, super::BoxError>> + Send;
@@ -138,33 +179,41 @@ pub trait OutboxHealth: Sync {
 
 /// Keep one instance per store and observer to reset vanished reasons.
 #[derive(Default)]
-pub struct OutboxSamples(std::collections::BTreeSet<String>);
+pub struct OutboxSamples(BTreeSet<String>);
+
 impl OutboxSamples {
-    /// Emit only complete reads. Call this instead of [`refresh_publications`] for detailed metrics.
+    /// Emit only complete reads, zeroing out reasons absent from this snapshot.
     pub async fn refresh(
         &mut self,
         store: &impl OutboxHealth,
-        observer: &impl Observe,
+        observer: &(impl Observe + ?Sized),
     ) -> Result<(), super::BoxError> {
         let sample = store.snapshot().await?;
-        let open = sample
-            .reasons
-            .values()
-            .map(|counts| counts.open)
-            .sum::<u64>();
-        observer.unpublished(sample.unpublished);
+        let open: u64 = sample.reasons.values().map(|counts| counts.open).sum();
+        observer.event(Event::Gauge(&Gauge::Unpublished, sample.unpublished as f64));
         observer.event(Event::Gauge(
             &Gauge::OldestUnpublished,
             sample.oldest.as_secs_f64(),
         ));
         observer.event(Event::Gauge(&Gauge::OpenViolations, open as f64));
-        for key in &self.0 {
-            if !sample.reasons.contains_key(key) {
-                observer.violations(key, ViolationCounts::default());
+        for reason in &self.0 {
+            if !sample.reasons.contains_key(reason) {
+                observer.event(Event::Gauge(
+                    &Gauge::ViolationsRecorded(reason.clone()),
+                    0.0,
+                ));
+                observer.event(Event::Gauge(&Gauge::ViolationsOpen(reason.clone()), 0.0));
             }
         }
         for (reason, counts) in &sample.reasons {
-            observer.violations(reason, *counts);
+            observer.event(Event::Gauge(
+                &Gauge::ViolationsRecorded(reason.clone()),
+                counts.recorded as f64,
+            ));
+            observer.event(Event::Gauge(
+                &Gauge::ViolationsOpen(reason.clone()),
+                counts.open as f64,
+            ));
         }
         self.0 = sample.reasons.into_keys().collect();
         Ok(())

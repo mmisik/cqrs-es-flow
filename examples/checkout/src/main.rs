@@ -53,6 +53,24 @@ async fn in_memory() -> Result<()> {
     for order in ["order-a", "order-b"] {
         println!("{order}: {}", app.order_events(order).join(" -> "));
     }
+
+    // The safety net. With the workflow switched off nothing confirms or cancels this order, so
+    // it stays open until the 24-hour deadline expires it.
+    let app = MemApp::expiry_only(Settings::default())?;
+    app.place("order-c", 2_500).await?;
+    app.settle().await?;
+    app.advance(Span::hours(23));
+    app.settle().await?;
+    println!(
+        "order-c after 23 h: {}",
+        app.order_events("order-c").join(" -> ")
+    );
+    app.advance(Span::hours(1));
+    app.settle().await?;
+    println!(
+        "order-c after 24 h: {}",
+        app.order_events("order-c").join(" -> ")
+    );
     Ok(())
 }
 

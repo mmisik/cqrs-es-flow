@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[[example]]
+name = "recovery"
+test = true
+
 [dependencies]
 cqrs-es-flow = { workspace = true, features = ["macros", "mem", "testing"] }
 postgres-es-flow.workspace = true
@@ -23,6 +27,7 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+cqrs-es-flow-runtime = { path = "../../crates/cqrs-es-flow-runtime" }
 postgres-es-flow = { workspace = true, features = ["snapshot"] }
 cqrs-es-flow-snapshot.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

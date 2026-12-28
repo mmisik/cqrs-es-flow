@@ -21,7 +21,54 @@ When an order is placed:
                                   └─ Declined / 15 min ─► ReleaseReservation (cancels the order)
 ```
 
-## Run it
+## Choose a level
+
+Run each level independently from the repository root. Start with the first two for a
+database-free walkthrough. Both use the same order workflow.
+
+| Level | Capabilities | Run |
+|---|---|---|
+| 1. [Basic](#run-in-memory) | In-memory workflows, polling, deadlines and compensation | `cargo run -p checkout -- --mem` |
+| 2. [Recovery](#recover-a-payment) (new) | Recoverable commands, retries, deduplication, broker outages and replay | `cargo run -p checkout --example recovery` |
+| 3. [PostgreSQL](#run-on-postgresql) | Durable workflows, projections and read-your-writes | `cargo run -p checkout` |
+| 4. [Messaging](#publish-to-shipping) (new) | Mapped facts, transactional outbox, health monitoring and violation repair | `cargo test -p checkout --test postgres facts:: -- --nocapture` |
+| 5. [Distributed](#two-primary-checkout) | Cross-shard workflows, crash recovery and refunds | `python tests/topology/shards.py 16 --checkout` |
+
+For a real broker, the separate [JetStream provisioning demo](../../docs/recoverable-messaging.md#run-the-standalone-example)
+adds lease loss, dead-letter redrive and supervised shutdown. It needs disposable PostgreSQL
+and JetStream instances.
+
+## Run in memory
+
+`cargo run -p checkout -- --mem` runs the checkout on `MemFlowStore` with a `ManualClock`, so
+hours pass instantly:
+
+```text
+order-a: Placed -> StockReserved -> Confirmed
+order-b: Placed -> StockReserved -> Cancelled
+order-c after 23 h: Placed
+order-c after 24 h: Placed -> Expired
+```
+
+`order-a` is paid after 3 minutes. `order-b` is not, so the workflow cancels it once its
+15-minute payment window has closed. `order-c` runs with the checkout workflow switched off, so
+only the 24-hour deadline can finish it. (cqrs-es's in-memory store also prints a line per load
+and store; that noise is upstream's.)
+
+## Recover a payment
+
+The [handler](examples/recovery.rs) receives a typed `Capture` envelope keyed by order ID.
+It appends to the payment stream, then deliberately reports a lost response. On redelivery
+`recover` reads that stream and checks the amount. This works because each payment settles
+only once. An external provider would need its own idempotency key or equivalent evidence.
+
+The simulated broker rejects the first receipt. The executor can still acknowledge the
+command because the command store holds the result. A sweep publishes it when the broker
+returns. Ordinary redelivery stays silent. Explicit replay sends identical receipt bytes
+with a fresh broker deduplication ID. A new command with a different amount for the same
+order is rejected as a conflict. Both stores live in memory for this run.
+
+## Run on PostgreSQL
 
 ```sh
 docker compose up -d                 # from the repository root: Postgres 16 on :5432
@@ -44,9 +91,41 @@ order_summary: order-3f2a9c1b-unpaid is cancelled
 Flags: `--serve` keeps the worker running after the scenario until Ctrl-C. Ctrl-C at any time
 cancels the worker's token and waits for in-flight steps to finish (graceful shutdown).
 
-No database? `cargo run -p checkout -- --mem` runs the same checkout on `MemFlowStore` with a
-`ManualClock`: the 16 minutes pass instantly. (cqrs-es's in-memory store prints a line per load
-and store; that noise is upstream's.)
+The worker runs at the same time as the caller, so a summary right after placing can already say
+`reserved` instead of `placed`. `ask_after` promises at least the caller's own write.
+
+No database? Use the [in-memory run](#run-in-memory).
+
+## Publish to shipping
+
+With PostgreSQL running, point SQLx at a test server where the role can create databases.
+The [shipping walkthrough](tests/postgres/facts.rs) uses a fresh database so the console
+publisher only drains this test's outbox.
+
+```sh
+export DATABASE_URL=postgres://flow:flow@localhost:5432/flow
+cargo test -p checkout --test postgres facts:: -- --nocapture
+```
+
+Only `OrderEvent::Confirmed` becomes a public `ReadyToShip` fact. The first mapping deliberately
+rejects it. A checkpoint with zero backlog can still have an open violation. The corrected
+mapping rereads the original event, stages the order ID and resolves the violation in one
+transaction. The relay uses the same fact registry to validate the message before publishing.
+
+A monitor polls beside the worker from start to finish. Each poll feeds `subscription_health`
+to a `StallTracker` and refreshes `OutboxSamples`, both kept for the life of the loop. The
+walkthrough waits for the monitor to report each change. A service would pass the `Metrics`
+observer instead of the demo's in-memory one and poll every few seconds. See
+[Monitor a worker](../../docs/recoverable-messaging.md#monitor-a-worker).
+
+```text
+Monitor: worker healthy, open violations: 0, unpublished: 0
+Monitor: worker healthy, open violations: 1, unpublished: 0
+Repair staged one fact.
+Monitor: worker healthy, open violations: 0, unpublished: 1
+shipping.ready received order-a
+Monitor: worker healthy, open violations: 0, unpublished: 0
+```
 
 ## Tests
 

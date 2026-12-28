@@ -18,6 +18,8 @@ use postgres_es_flow::PgFlowStoreOptions;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
+#[path = "postgres/facts.rs"]
+mod facts;
 #[path = "postgres/local.rs"]
 mod local;
 

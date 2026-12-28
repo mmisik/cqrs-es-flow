@@ -171,6 +171,7 @@ dependencies = [
  "chrono",
  "cqrs-es",
  "cqrs-es-flow",
+ "cqrs-es-flow-runtime",
  "cqrs-es-flow-snapshot",
  "futures",
  "postgres-es",

@@ -43,13 +43,13 @@ impl Outbox for crate::PgTx {
 }
 
 pub(crate) async fn record_violation(
-    db: &mut PgConnection,
+    conn: &mut PgConnection,
     violation: &Violation<'_>,
-) -> Result<(), FlowError> {
+) -> Result<bool, FlowError> {
     let event = violation.event;
     let sequence = i64::try_from(event.sequence)
         .map_err(|_| FlowError::Invalid("event sequence too large".into()))?;
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO flow_integration_violations
              (subscription,aggregate_type,aggregate_id,sequence,event_type,reason,event_id)
          VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
@@ -61,10 +61,10 @@ pub(crate) async fn record_violation(
     .bind(&event.event_type)
     .bind(violation.reason)
     .bind(event.event_id)
-    .execute(db)
+    .execute(conn)
     .await
     .map_err(FlowError::storage)?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 impl Outbox for PgOutbox<'_> {

@@ -134,10 +134,10 @@ impl PublicationFixture for Fixture {
         )
     }
     async fn record(&self, event: &LogEvent, other_subscription: bool) -> Result<(), BoxError> {
-        let mut c = self.store().0.acquire().await?;
+        let mut conn = self.store().0.acquire().await?;
         self.store()
             .record(
-                &mut c,
+                &mut conn,
                 Violation::mapped(
                     if other_subscription {
                         "other"
@@ -148,11 +148,16 @@ impl PublicationFixture for Fixture {
                     "test",
                 ),
             )
-            .await
+            .await?;
+        Ok(())
     }
     async fn resolve(&self, id: i64, action: Resolution) -> Result<Result<(), Refusal>, BoxError> {
-        let mut c = self.store().0.acquire().await?;
-        self.0.resolve(&mut c, id, action, "reviewed").await
+        let mut conn = self.store().0.acquire().await?;
+        Ok(self
+            .0
+            .resolve(&mut conn, id, action, "reviewed")
+            .await?
+            .map(|_| ()))
     }
     async fn publish_and_purge(&self) -> Result<(), BoxError> {
         let pool = &self.store().0;
@@ -257,19 +262,31 @@ async fn outbox_health_and_broker_failures(pool: PgPool) -> Result<(), BoxError>
         samples: Mutex<Vec<(String, u64)>>,
     }
     impl Observe for Capture {
-        fn event(&self, e: Event<'_>) {
-            if let Event::Gauge(Gauge::OpenViolations, n) = e {
-                self.samples.lock().unwrap().push(("open".into(), n as u64));
+        fn event(&self, event: Event<'_>) {
+            match event {
+                Event::PublishFailed => {
+                    self.failures.fetch_add(1, Ordering::Relaxed);
+                }
+                Event::Gauge(Gauge::OpenViolations, value) => {
+                    self.samples
+                        .lock()
+                        .unwrap()
+                        .push(("open".into(), value as u64));
+                }
+                Event::Gauge(Gauge::ViolationsOpen(reason), value) => {
+                    self.samples
+                        .lock()
+                        .unwrap()
+                        .push((reason.clone(), value as u64));
+                }
+                Event::Gauge(Gauge::Unpublished, value) => {
+                    self.samples
+                        .lock()
+                        .unwrap()
+                        .push(("pending".into(), value as u64));
+                }
+                _ => {}
             }
-        }
-        fn publish_failed(&self) {
-            self.failures.fetch_add(1, Ordering::Relaxed);
-        }
-        fn violations(&self, reason: &str, n: ViolationCounts) {
-            self.samples.lock().unwrap().push((reason.into(), n.open));
-        }
-        fn unpublished(&self, n: u64) {
-            self.samples.lock().unwrap().push(("pending".into(), n));
         }
     }
     struct Offline;
@@ -326,6 +343,12 @@ async fn outbox_health_and_broker_failures(pool: PgPool) -> Result<(), BoxError>
         }
     );
     assert_eq!(s.reasons["size"].open, 1);
+    let (age, open) = store.health().await?;
+    assert!(age >= Duration::from_secs(10));
+    assert_eq!(open, 2);
+    refresh_publications(store, &obs).await?;
+    assert!(obs.samples.lock().unwrap().contains(&("open".into(), 2)));
+    obs.samples.lock().unwrap().clear();
     samples.refresh(store, &obs).await?;
     assert!(obs.samples.lock().unwrap().contains(&("open".into(), 2)));
     obs.samples.lock().unwrap().clear();
@@ -348,12 +371,335 @@ async fn outbox_health_and_broker_failures(pool: PgPool) -> Result<(), BoxError>
     sqlx::query("UPDATE flow_integration_outbox SET published_at=clock_timestamp()")
         .execute(&pool)
         .await?;
-    samples.refresh(store, &obs).await?;
     assert_eq!(store.health().await?, (Duration::ZERO, 0));
-    assert_eq!(store.snapshot().await?.oldest, Duration::ZERO);
+    refresh_publications(store, &obs).await?;
+    samples.refresh(store, &obs).await?;
+    let final_snapshot = store.snapshot().await?;
+    assert_eq!(final_snapshot.unpublished, 0);
+    assert_eq!(final_snapshot.oldest, Duration::ZERO);
+    assert!(
+        final_snapshot
+            .reasons
+            .values()
+            .all(|counts| counts.open == 0)
+    );
     let values = obs.samples.lock().unwrap();
     for key in ["open", "format", "size", "pending"] {
         assert!(values.contains(&(key.into(), 0)));
     }
+    Ok(())
+}
+
+/// Two concurrent repairs on the same subscription and aggregate serialize on a
+/// transaction-scoped lock so an older event cannot commit after a newer repair.
+#[sqlx::test(migrations = false)]
+async fn concurrent_ordered_repairs_serialize_per_aggregate(pool: PgPool) -> Result<(), BoxError> {
+    let p = setup(&pool).await;
+    let first = event(&pool, 1).await;
+    let second = event(&pool, 2).await;
+    let mut setup_conn = pool.acquire().await?;
+    p.store
+        .record(
+            &mut setup_conn,
+            Violation::mapped("pair", &first, "invalid"),
+        )
+        .await?;
+    p.store
+        .record(
+            &mut setup_conn,
+            Violation::mapped("pair", &second, "invalid"),
+        )
+        .await?;
+    let rows = p.store.list(true, 10).await?;
+    assert_eq!(rows.len(), 2);
+    let first_id = rows[0].id;
+    let second_id = rows[1].id;
+
+    // Begin repairing event 2 and hold its transaction open before commit.
+    let mut tx_second = pool.begin().await?;
+    let locked_second = p.store.lock(&mut tx_second, second_id).await?.unwrap();
+    let facts_second = p
+        .translator
+        .plan(&mut tx_second, &p.store, &locked_second)
+        .await?
+        .unwrap();
+    for fact in &facts_second {
+        postgres_es_flow::messaging::PgOutbox(&mut tx_second)
+            .stage(&p.translator.facts, fact)
+            .await?;
+    }
+    p.store
+        .resolve(&mut tx_second, second_id, Resolution::Repaired, "fixed")
+        .await?;
+
+    // Start repairing event 1 on a second connection while event 2 is still uncommitted.
+    let pool_for_first = pool.clone();
+    let mut repair_first = tokio::spawn(async move {
+        let publication = Publication {
+            store: PgMessaging(pool_for_first.clone()),
+            translator: Translator {
+                mapping: Pair,
+                facts: Facts::new(
+                    "source",
+                    vec![Entry::new::<Change>(true)],
+                    4096,
+                    Codec::JSON,
+                )?,
+            },
+        };
+        let mut conn = pool_for_first.acquire().await?;
+        publication
+            .resolve(&mut conn, first_id, Resolution::Repaired, "fixed")
+            .await
+    });
+
+    // Event 1 must block on the shared aggregate repair lock while event 2 is in flight.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut repair_first)
+            .await
+            .is_err(),
+        "concurrent repair did not wait for in-flight aggregate lock"
+    );
+
+    // Commit event 2, mark its facts published and purge them before inspecting event 1.
+    tx_second.commit().await?;
+    sqlx::query(
+        "UPDATE flow_integration_outbox SET published_at=clock_timestamp()-interval '31 days'",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        purge_published(&pool, Duration::from_secs(30 * 86400), 1000).await?,
+        2
+    );
+
+    let first_outcome = repair_first
+        .await
+        .map_err(|e| BoxError::from(e.to_string()))??;
+    assert_eq!(first_outcome, Err(Refusal::Superseded));
+    let outbox_count: i64 = sqlx::query_scalar("SELECT count(*) FROM flow_integration_outbox")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(outbox_count, 0);
+    let open = p.store.list(true, 10).await?;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, first_id);
+    Ok(())
+}
+
+/// A successor published under an earlier configuration still blocks ordered repair
+/// if a stricter configuration (such as a lower byte limit) makes it invalid.
+#[sqlx::test(migrations = false)]
+async fn ordered_repair_refuses_newly_invalid_successor_after_purge(
+    pool: PgPool,
+) -> Result<(), BoxError> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Note(String);
+    impl Message for Note {
+        const KIND: &'static str = "Note";
+        const VERSION: u16 = 1;
+        const ROUTE: &'static str = "notes";
+    }
+    struct NoteMapping;
+    impl Mapping for NoteMapping {
+        type Connection = PgConnection;
+        type Public = ();
+        const SUBSCRIPTION: &'static str = "notes";
+        fn filter(&self) -> Filter {
+            Filter::all()
+        }
+        fn public(&self, _: &str, name: &str) -> Option<()> {
+            (name == "Noted").then_some(())
+        }
+        async fn map(
+            &self,
+            _: (),
+            event: &LogEvent,
+            _: &mut PgConnection,
+        ) -> Result<Mapped, MapError> {
+            let text = event.payload["text"]
+                .as_str()
+                .ok_or(MapError::Malformed("missing_text"))?;
+            Ok(Mapped::Facts(vec![Draft {
+                kind: Note::KIND,
+                version: Note::VERSION,
+                body: serde_json::json!(text),
+                occurred_at: Some(event.occurred_at),
+            }]))
+        }
+    }
+
+    postgres_es_flow::migrate(&pool).await?;
+    messaging::migrate(&pool).await?;
+    let make_publication = |limit| -> Result<Publication<NoteMapping, Facts>, BoxError> {
+        Ok(Publication {
+            store: PgMessaging(pool.clone()),
+            translator: Translator {
+                mapping: NoteMapping,
+                facts: Facts::new("source", vec![Entry::new::<Note>(true)], limit, Codec::JSON)?,
+            },
+        })
+    };
+
+    let insert = |seq: i64, text: String| {
+        let pool = pool.clone();
+        async move {
+            let id = Uuid::new_v4();
+            let payload = serde_json::json!({ "text": text });
+            let at = sqlx::query_scalar(
+                "INSERT INTO flow_log(aggregate_type, aggregate_id, sequence, event_type,
+                        event_version, payload, metadata, event_id)
+                    VALUES('Channel', 'size-test', $1, 'Noted', '1', $2, '{}', $3)
+                    RETURNING occurred_at",
+            )
+            .bind(seq)
+            .bind(&payload)
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            LogEvent::new(
+                LogPosition::new(1, seq),
+                "Channel",
+                "size-test",
+                seq as u64,
+                "Noted",
+                payload,
+                at,
+            )
+            .with_event_id(id)
+        }
+    };
+
+    let first = insert(1, "ok".into()).await;
+    let second = insert(2, "x".repeat(300)).await;
+    let wide = make_publication(4096)?;
+    let mut conn = pool.acquire().await?;
+    wide.store
+        .record(&mut conn, Violation::mapped("notes", &first, "old_error"))
+        .await?;
+    wide.apply(&mut conn, &second).await?;
+    sqlx::query(
+        "UPDATE flow_integration_outbox SET published_at=clock_timestamp()-interval '31 days'",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        purge_published(&pool, Duration::from_secs(30 * 86400), 1000).await?,
+        1
+    );
+
+    // Lower the configured byte limit so event 2 now translates as Invalid("oversized")
+    // while event 1 still fits.
+    let narrow = make_publication(320)?;
+    assert!(matches!(
+        narrow.translator.translate(&mut conn, &first).await?,
+        Translation::Facts(_)
+    ));
+    assert!(matches!(
+        narrow.translator.translate(&mut conn, &second).await?,
+        Translation::Invalid("oversized")
+    ));
+
+    let row = narrow.store.list(true, 1).await?.remove(0);
+    assert_eq!(
+        narrow
+            .resolve(&mut conn, row.id, Resolution::Repaired, "retry")
+            .await?,
+        Err(Refusal::Superseded)
+    );
+    Ok(())
+}
+
+/// Ordered repair rejects caller-owned REPEATABLE READ transactions whose snapshot
+/// could hide committed successors, and pins top-level repair transactions to READ COMMITTED.
+#[sqlx::test(migrations = false)]
+async fn ordered_repair_rejects_repeatable_read_and_pins_default_isolation(
+    pool: PgPool,
+) -> Result<(), BoxError> {
+    let p = setup(&pool).await;
+    let first = event(&pool, 1).await;
+    let second = event(&pool, 2).await;
+    let mut setup_conn = pool.acquire().await?;
+    p.store
+        .record(
+            &mut setup_conn,
+            Violation::mapped("pair", &first, "invalid"),
+        )
+        .await?;
+    p.store
+        .record(
+            &mut setup_conn,
+            Violation::mapped("pair", &second, "invalid"),
+        )
+        .await?;
+    let rows = p.store.list(true, 10).await?;
+    let first_row = &rows[0];
+    let second_id = rows[1].id;
+
+    // Open a REPEATABLE READ transaction and pin its snapshot while event 2 is still open.
+    let mut rr_tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *rr_tx)
+        .await?;
+    let _snapshot_pin: i64 = sqlx::query_scalar("SELECT count(*) FROM flow_integration_violations")
+        .fetch_one(&mut *rr_tx)
+        .await?;
+
+    // Repair, publish, and purge event 2 on a separate connection.
+    let mut other_conn = pool.acquire().await?;
+    assert_eq!(
+        p.resolve(&mut other_conn, second_id, Resolution::Repaired, "fixed")
+            .await?,
+        Ok(2)
+    );
+    sqlx::query(
+        "UPDATE flow_integration_outbox SET published_at=clock_timestamp()-interval '31 days'",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        purge_published(&pool, Duration::from_secs(30 * 86400), 1000).await?,
+        2
+    );
+
+    // Both Publication::resolve and direct Translator::plan must refuse REPEATABLE READ.
+    assert!(
+        p.resolve(&mut rr_tx, first_row.id, Resolution::Repaired, "stale")
+            .await
+            .is_err()
+    );
+    assert!(
+        p.translator
+            .plan(&mut rr_tx, &p.store, first_row)
+            .await
+            .is_err()
+    );
+    rr_tx.rollback().await?;
+
+    let outbox_count: i64 = sqlx::query_scalar("SELECT count(*) FROM flow_integration_outbox")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(outbox_count, 0);
+
+    // A non-transactional connection with session default REPEATABLE READ is pinned to
+    // READ COMMITTED by Publication::resolve and sees the committed successor.
+    let mut default_rr_conn = pool.acquire().await?;
+    sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+        .execute(&mut *default_rr_conn)
+        .await?;
+    assert_eq!(
+        p.resolve(
+            &mut default_rr_conn,
+            first_row.id,
+            Resolution::Repaired,
+            "fixed",
+        )
+        .await?,
+        Err(Refusal::Superseded)
+    );
+    sqlx::query("RESET default_transaction_isolation")
+        .execute(&mut *default_rr_conn)
+        .await?;
     Ok(())
 }

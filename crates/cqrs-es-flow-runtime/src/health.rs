@@ -73,31 +73,36 @@ mod tests {
     }
     #[test]
     fn progress_is_independent_and_bound_exclusive() {
-        let mut t = StallTracker::new(Duration::from_secs(2));
+        let mut tracker = StallTracker::new(Duration::from_secs(2));
         let start = Instant::now();
         let mut subs = [active("one"), active("two"), active("three")];
-        assert_eq!(t.assess(&subs, start), WorkerHealth::default());
+        assert_eq!(tracker.assess(&subs, start), WorkerHealth::default());
         assert!(
-            t.assess(&subs, start + Duration::from_secs(2))
+            tracker
+                .assess(&subs, start + Duration::from_secs(2))
                 .stalled
                 .is_empty()
         );
         subs[0].cursor.0 = "2".into();
         subs[1].cursor.1 += 1;
         assert_eq!(
-            t.assess(&subs, start + Duration::from_secs(3)).stalled,
+            tracker
+                .assess(&subs, start + Duration::from_secs(3))
+                .stalled,
             ["three"]
         );
         subs[2].cursor.1 += 1;
         assert!(
-            t.assess(&subs, start + Duration::from_secs(4))
+            tracker
+                .assess(&subs, start + Duration::from_secs(4))
                 .stalled
                 .is_empty()
         );
     }
+
     #[test]
     fn exemptions_clear_timers() {
-        let mut t = StallTracker::new(Duration::from_secs(1));
+        let mut tracker = StallTracker::new(Duration::from_secs(1));
         let now = Instant::now();
         let subs = [
             active("parked"),
@@ -105,17 +110,17 @@ mod tests {
             active("idle"),
             active("removed"),
         ];
-        t.assess(&subs, now);
+        tracker.assess(&subs, now);
         let mut paused = subs.clone();
         paused[0].parked = true;
         paused[1].in_backoff = true;
         paused[2].backlog = 0;
-        let h = t.assess(&paused[..3], now + Duration::from_secs(2));
-        assert_eq!(h.parked, ["parked"]);
-        assert_eq!(h.backing_off, ["retry"]);
-        assert!(h.stalled.is_empty());
+        let health = tracker.assess(&paused[..3], now + Duration::from_secs(2));
+        assert_eq!(health.parked, ["parked"]);
+        assert_eq!(health.backing_off, ["retry"]);
+        assert!(health.stalled.is_empty());
         assert_eq!(
-            t.assess(&subs, now + Duration::from_secs(5)),
+            tracker.assess(&subs, now + Duration::from_secs(5)),
             WorkerHealth::default()
         );
     }

@@ -66,11 +66,19 @@ pub(crate) fn register(
     workflow: CheckoutWorkflow,
     settings: Settings,
 ) -> WorkerBuilder {
+    let builder = builder.workflow(workflow).starter(CheckoutStarter);
+    configure_expiry(builder, orders, settings.expire_after)
+}
+
+/// Registers only the order expiry: its scheduler and its owner. [`configure`] includes it. On
+/// its own it is a deployment whose checkout workflow is switched off, which is when the safety
+/// net matters.
+pub fn configure_expiry(
+    builder: WorkerBuilder,
+    orders: Handle<Order>,
+    expire_after: Duration,
+) -> WorkerBuilder {
     builder
-        .workflow(workflow)
-        .starter(CheckoutStarter)
-        .typed_event_handler::<Order, _>(ExpiryScheduler {
-            expire_after: settings.expire_after,
-        })
+        .typed_event_handler::<Order, _>(ExpiryScheduler { expire_after })
         .deadline_owner(order_expiry_owner(orders))
 }

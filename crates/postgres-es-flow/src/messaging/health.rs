@@ -47,22 +47,36 @@ pub async fn subscription_health(
         .await?;
     Ok(rows
         .into_iter()
-        .map(|r| SubscriptionStatus {
-            name: r.name,
-            parked: r.parked,
-            in_backoff: r.in_backoff,
-            cursor: (r.cp_tx, r.cp_position),
-            backlog: r.backlog,
-            oldest_pending_secs: r.oldest_pending_secs,
+        .map(|row| SubscriptionStatus {
+            name: row.name,
+            parked: row.parked,
+            in_backoff: row.in_backoff,
+            cursor: (row.cp_tx, row.cp_position),
+            backlog: row.backlog,
+            oldest_pending_secs: row.oldest_pending_secs,
         })
         .collect())
 }
 
 use cqrs_es_flow::messaging::{
     BoxError,
-    observation::{OutboxHealth, OutboxSnapshot, ViolationCounts},
+    observation::{OutboxHealth, OutboxSnapshot, PublicationHealth, ViolationCounts},
 };
 use std::time::Duration;
+
+impl PublicationHealth for super::PgMessaging {
+    async fn health(&self) -> Result<(Duration, u64), BoxError> {
+        let (age, open): (f64, i64) = sqlx::query_as(
+            "SELECT coalesce(extract(epoch FROM statement_timestamp() - min(created_at)), 0)::float8,
+                    (SELECT count(*) FROM flow_integration_violations WHERE resolution IS NULL)
+             FROM flow_integration_outbox
+             WHERE published_at IS NULL",
+        )
+        .fetch_one(&self.0)
+        .await?;
+        Ok((Duration::try_from_secs_f64(age.max(0.0))?, open.try_into()?))
+    }
+}
 
 #[derive(sqlx::FromRow)]
 struct Sample {
