@@ -212,7 +212,7 @@ impl Settings {
     ) -> Result<usize, BoxError> {
         let mut n = 0;
         for _ in 0..limit {
-            match publish_one(store, sink, registry, self.lease, &self.retry)
+            match publish_one_observed(store, sink, registry, self.lease, &self.retry, observer)
                 .await
                 .map_err(|_| "relay storage failure")?
             {

@@ -57,3 +57,53 @@ pub async fn subscription_health(
         })
         .collect())
 }
+
+use cqrs_es_flow::messaging::{
+    BoxError,
+    observation::{OutboxHealth, OutboxSnapshot, ViolationCounts},
+};
+use std::time::Duration;
+
+#[derive(sqlx::FromRow)]
+struct Sample {
+    pending: i64,
+    age: f64,
+    reason: Option<String>,
+    recorded: Option<i64>,
+    unresolved: Option<i64>,
+}
+
+impl OutboxHealth for super::PgMessaging {
+    async fn snapshot(&self) -> Result<OutboxSnapshot, BoxError> {
+        // One statement keeps both aggregates on the same MVCC snapshot.
+        let rows = sqlx::query_as::<_, Sample>(
+            "SELECT pending,age,reason,recorded,unresolved
+             FROM (SELECT count(*) AS pending,
+                coalesce(extract(epoch FROM statement_timestamp()-min(created_at)),0)::float8 AS age
+                FROM flow_integration_outbox WHERE published_at IS NULL) backlog
+             LEFT JOIN (SELECT reason,count(*) AS recorded,
+                count(*) FILTER (WHERE resolution IS NULL) AS unresolved
+                FROM flow_integration_violations GROUP BY reason) reasons ON true",
+        )
+        .fetch_all(&self.0)
+        .await?;
+        let totals = rows.first().ok_or("missing outbox sample")?;
+        let mut sample = OutboxSnapshot {
+            unpublished: totals.pending.try_into()?,
+            oldest: Duration::try_from_secs_f64(totals.age.max(0.))?,
+            ..Default::default()
+        };
+        for row in rows {
+            if let Some(reason) = row.reason {
+                sample.reasons.insert(
+                    reason,
+                    ViolationCounts {
+                        recorded: row.recorded.ok_or("missing recorded count")?.try_into()?,
+                        open: row.unresolved.ok_or("missing open count")?.try_into()?,
+                    },
+                );
+            }
+        }
+        Ok(sample)
+    }
+}

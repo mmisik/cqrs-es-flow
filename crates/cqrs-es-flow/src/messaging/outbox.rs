@@ -145,6 +145,23 @@ pub async fn publish_one(
     lease: Duration,
     retry: &RetryPolicy,
 ) -> Result<PublishOutcome, FlowError> {
+    publish_one_observed(store, publisher, registry, lease, retry, &NoObservation).await
+}
+
+struct NoObservation;
+impl super::observation::Observe for NoObservation {
+    fn event(&self, _: super::observation::Event<'_>) {}
+}
+
+/// As [`publish_one`], reporting broker failures independently of retry storage.
+pub async fn publish_one_observed(
+    store: &impl Relay,
+    publisher: &impl Publisher,
+    registry: &impl Registry,
+    lease: Duration,
+    retry: &RetryPolicy,
+    observer: &impl super::observation::Observe,
+) -> Result<PublishOutcome, FlowError> {
     let Some(claim) = store.claim(lease).await? else {
         return Ok(PublishOutcome::Idle);
     };
@@ -160,10 +177,13 @@ pub async fn publish_one(
             .await
         {
             Ok(()) => (PublishOutcome::Published, None),
-            Err(error) => (
-                PublishOutcome::Retry(error),
-                Some(retry.backoff(claim.attempt)),
-            ),
+            Err(error) => {
+                observer.publish_failed();
+                (
+                    PublishOutcome::Retry(error),
+                    Some(retry.backoff(claim.attempt)),
+                )
+            }
         },
         None => (PublishOutcome::Invalid, Some(retry.cap)),
     };

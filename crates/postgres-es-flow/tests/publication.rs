@@ -234,3 +234,117 @@ async fn erased_successor_is_unsafe(pool: PgPool) -> Result<(), BoxError> {
     );
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+async fn outbox_health_and_broker_failures(pool: PgPool) -> Result<(), BoxError> {
+    use observation::*;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    #[derive(Default)]
+    struct Capture {
+        failures: AtomicUsize,
+        samples: Mutex<Vec<(String, u64)>>,
+    }
+    impl Observe for Capture {
+        fn event(&self, e: Event<'_>) {
+            if let Event::Gauge(Gauge::OpenViolations, n) = e {
+                self.samples.lock().unwrap().push(("open".into(), n as u64));
+            }
+        }
+        fn publish_failed(&self) {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        fn violations(&self, reason: &str, n: ViolationCounts) {
+            self.samples.lock().unwrap().push((reason.into(), n.open));
+        }
+        fn unpublished(&self, n: u64) {
+            self.samples.lock().unwrap().push(("pending".into(), n));
+        }
+    }
+    struct Offline;
+    impl Publisher for Offline {
+        async fn publish(&self, _: &str, _: Uuid, _: &[u8]) -> Result<(), BoxError> {
+            Err("unavailable".into())
+        }
+    }
+    let p = setup(&pool).await;
+    let store = &p.store;
+    assert_eq!(store.snapshot().await?, OutboxSnapshot::default());
+    let mut c = pool.acquire().await?;
+    p.apply(&mut c, &event(&pool, 1).await).await?;
+    for (n, reason) in [(2, "format"), (3, "format"), (4, "size")] {
+        store
+            .record(
+                &mut c,
+                Violation::mapped("pair", &event(&pool, n).await, reason),
+            )
+            .await?;
+    }
+    let row = store.list(true, 1).await?.remove(0);
+    p.resolve(&mut c, row.id, Resolution::Dismissed, "ignored")
+        .await?
+        .unwrap();
+    let obs = Capture::default();
+    let mut samples = OutboxSamples::default();
+    sqlx::query(
+        "UPDATE flow_integration_outbox SET created_at=clock_timestamp()-interval '10 seconds'",
+    )
+    .execute(&pool)
+    .await?;
+    assert!(matches!(
+        publish_one_observed(
+            store,
+            &Offline,
+            &p.translator.facts,
+            Duration::from_secs(60),
+            &cqrs_es_flow::RetryPolicy::default(),
+            &obs
+        )
+        .await?,
+        PublishOutcome::Retry(_)
+    ));
+    assert_eq!(obs.failures.load(Ordering::Relaxed), 1);
+    let s = store.snapshot().await?;
+    assert_eq!(s.unpublished, 2);
+    assert!(s.oldest >= Duration::from_secs(10));
+    assert_eq!(
+        s.reasons["format"],
+        ViolationCounts {
+            recorded: 2,
+            open: 1
+        }
+    );
+    assert_eq!(s.reasons["size"].open, 1);
+    samples.refresh(store, &obs).await?;
+    assert!(obs.samples.lock().unwrap().contains(&("open".into(), 2)));
+    obs.samples.lock().unwrap().clear();
+    sqlx::query("ALTER TABLE flow_integration_violations RENAME TO unavailable")
+        .execute(&pool)
+        .await?;
+    assert!(samples.refresh(store, &obs).await.is_err());
+    assert!(obs.samples.lock().unwrap().is_empty());
+    sqlx::query("ALTER TABLE unavailable RENAME TO flow_integration_violations")
+        .execute(&pool)
+        .await?;
+    for row in store.list(true, 10).await? {
+        p.resolve(&mut c, row.id, Resolution::Dismissed, "ignored")
+            .await?
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM flow_integration_violations WHERE reason='size'")
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE flow_integration_outbox SET published_at=clock_timestamp()")
+        .execute(&pool)
+        .await?;
+    samples.refresh(store, &obs).await?;
+    assert_eq!(store.health().await?, (Duration::ZERO, 0));
+    assert_eq!(store.snapshot().await?.oldest, Duration::ZERO);
+    let values = obs.samples.lock().unwrap();
+    for key in ["open", "format", "size", "pending"] {
+        assert!(values.contains(&(key.into(), 0)));
+    }
+    Ok(())
+}
