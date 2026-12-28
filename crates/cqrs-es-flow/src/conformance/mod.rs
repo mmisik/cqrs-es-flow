@@ -85,6 +85,8 @@
     clippy::similar_names
 )]
 
+pub mod messaging;
+
 use std::future::Future;
 use std::sync::Arc;
 

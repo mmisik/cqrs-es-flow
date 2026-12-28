@@ -88,48 +88,91 @@ async fn event(pool: &PgPool, seq: i64) -> LogEvent {
     )
     .with_event_id(id)
 }
+
+use cqrs_es_flow::conformance::messaging::{
+    PublicationFixture, ordered_repair, transactional_publication,
+};
+struct Fixture(Publication<Pair, Facts>);
+impl PublicationFixture for Fixture {
+    type Store = PgMessaging;
+    fn store(&self) -> &PgMessaging {
+        &self.0.store
+    }
+    async fn expected(&self, event: &LogEvent) -> Result<[Envelope; 2], BoxError> {
+        let mut c = self.store().0.acquire().await?;
+        let Translation::Facts(v) = self.0.translator.translate(&mut c, event).await? else {
+            return Err("expected facts".into());
+        };
+        v.try_into().map_err(|_| "expected two facts".into())
+    }
+    fn encode(&self, fact: &Envelope) -> Result<Vec<u8>, BoxError> {
+        Ok(encode_checked(&self.0.translator.facts, fact)?)
+    }
+    async fn apply(&self, event: &LogEvent) -> Result<(), BoxError> {
+        let mut c = self.store().0.acquire().await?;
+        self.0.apply(&mut c, event).await
+    }
+    async fn conflict(&self, fact: &Envelope) -> Result<(), BoxError> {
+        sqlx::query("INSERT INTO flow_integration_outbox(logical_id,message_id,body) VALUES($1,$2,'conflict')")
+            .bind(fact.logical_id).bind(fact.id).execute(&self.store().0).await?;
+        Ok(())
+    }
+    async fn clear_conflict(&self, id: Uuid) -> Result<(), BoxError> {
+        sqlx::query("DELETE FROM flow_integration_outbox WHERE logical_id=$1")
+            .bind(id)
+            .execute(&self.store().0)
+            .await?;
+        Ok(())
+    }
+    async fn rows(&self) -> Result<std::collections::BTreeMap<Uuid, Vec<u8>>, BoxError> {
+        Ok(
+            sqlx::query_as("SELECT logical_id,body FROM flow_integration_outbox")
+                .fetch_all(&self.store().0)
+                .await?
+                .into_iter()
+                .collect(),
+        )
+    }
+    async fn record(&self, event: &LogEvent, other_subscription: bool) -> Result<(), BoxError> {
+        let mut c = self.store().0.acquire().await?;
+        self.store()
+            .record(
+                &mut c,
+                Violation::mapped(
+                    if other_subscription {
+                        "other"
+                    } else {
+                        Pair::SUBSCRIPTION
+                    },
+                    event,
+                    "test",
+                ),
+            )
+            .await
+    }
+    async fn resolve(&self, id: i64, action: Resolution) -> Result<Result<(), Refusal>, BoxError> {
+        let mut c = self.store().0.acquire().await?;
+        self.0.resolve(&mut c, id, action, "reviewed").await
+    }
+    async fn publish_and_purge(&self) -> Result<(), BoxError> {
+        let pool = &self.store().0;
+        sqlx::query(
+            "UPDATE flow_integration_outbox SET published_at=clock_timestamp()-interval '31 days'",
+        )
+        .execute(pool)
+        .await?;
+        assert_eq!(
+            purge_published(pool, Duration::from_secs(30 * 86400), 1000).await?,
+            2
+        );
+        Ok(())
+    }
+}
+
 #[sqlx::test(migrations = false)]
 async fn all_or_none_and_stable_bytes(pool: PgPool) -> Result<(), BoxError> {
-    let p = setup(&pool).await;
-    let e = event(&pool, 1).await;
-    let mut c = pool.acquire().await?;
-    let Translation::Facts(v) = p.translator.translate(&mut c, &e).await? else {
-        panic!()
-    };
-    sqlx::query(
-        "INSERT INTO flow_integration_outbox(logical_id, message_id, body)
-            VALUES($1, $2, 'conflict')",
-    )
-    .bind(v[1].logical_id)
-    .bind(v[1].id)
-    .execute(&mut *c)
-    .await?;
-    assert!(p.apply(&mut c, &e).await.is_err());
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM flow_integration_outbox")
-            .fetch_one(&mut *c)
-            .await?,
-        1
-    );
-    sqlx::query("DELETE FROM flow_integration_outbox")
-        .execute(&mut *c)
-        .await?;
-    p.store
-        .record(&mut c, Violation::mapped("pair", &e, "test"))
-        .await?;
-    let row = p.store.list(true, 1).await?.remove(0);
-    p.resolve(&mut c, row.id, Resolution::Repaired, "fixed")
-        .await?
-        .unwrap();
-    p.apply(&mut c, &e).await?;
-    for m in v {
-        let body: Vec<u8> =
-            sqlx::query_scalar("SELECT body FROM flow_integration_outbox WHERE logical_id=$1")
-                .bind(m.logical_id)
-                .fetch_one(&mut *c)
-                .await?;
-        assert_eq!(body, encode_checked(&p.translator.facts, &m)?);
-    }
+    let f = Fixture(setup(&pool).await);
+    transactional_publication(&f, &event(&pool, 1).await).await?;
     assert_eq!(
         purge_published(&pool, Duration::from_secs(1), 1000).await?,
         0
@@ -138,42 +181,8 @@ async fn all_or_none_and_stable_bytes(pool: PgPool) -> Result<(), BoxError> {
 }
 #[sqlx::test(migrations = false)]
 async fn retained_history_and_subscription_scope(pool: PgPool) -> Result<(), BoxError> {
-    let p = setup(&pool).await;
-    let e = event(&pool, 1).await;
-    let later = event(&pool, 2).await;
-    let mut c = pool.acquire().await?;
-    p.store
-        .record(&mut c, Violation::mapped("pair", &e, "test"))
-        .await?;
-    let row = p.store.list(true, 1).await?.remove(0);
-    p.apply(&mut c, &later).await?;
-    sqlx::query(
-        "UPDATE flow_integration_outbox
-            SET published_at=clock_timestamp()-interval '31 days'",
-    )
-    .execute(&mut *c)
-    .await?;
-    assert_eq!(
-        purge_published(&pool, Duration::from_secs(30 * 86400), 1000).await?,
-        2
-    );
-    p.store
-        .record(&mut c, Violation::mapped("other", &later, "test"))
-        .await?;
-    assert_eq!(
-        p.resolve(&mut c, row.id, Resolution::Repaired, "fixed")
-            .await?,
-        Err(Refusal::Superseded)
-    );
-    p.resolve(&mut c, row.id, Resolution::Dismissed, "obsolete")
-        .await?
-        .unwrap();
-    assert_eq!(
-        p.resolve(&mut c, row.id, Resolution::Repaired, "fixed")
-            .await?,
-        Err(Refusal::Closed)
-    );
-    Ok(())
+    let f = Fixture(setup(&pool).await);
+    ordered_repair(&f, &event(&pool, 1).await, &event(&pool, 2).await).await
 }
 
 /// A whole page of private events must not hide a later ordered fact.
