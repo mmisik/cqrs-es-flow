@@ -16,6 +16,9 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
 
+mod commands;
+pub use commands::Commands;
+pub use migrations::migrate_commands;
 mod migrations;
 pub use migrations::{
     OUTBOX_SCHEMA, SCHEMA, migrate, migrate_inbox, migrate_outbox, migrate_violations,
@@ -255,3 +258,6 @@ impl Inbox for PgMessaging {
         }
     }
 }
+mod health;
+pub use health::{SubscriptionStatus, subscription_health};
+pub mod publication;

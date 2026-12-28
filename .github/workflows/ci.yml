@@ -31,7 +31,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo build --locked --workspace
-      - run: cargo build --locked -p cqrs-es-flow -p postgres-es-flow -p cqrs-es-flow-snapshot --no-default-features
+      - run: cargo build --locked -p cqrs-es-flow -p postgres-es-flow -p cqrs-es-flow-snapshot -p cqrs-es-flow-runtime --no-default-features
       - run: python3 -B -m unittest discover -s tests/topology
       - run: cargo clippy --workspace --all-targets --all-features
       - run: cargo doc --workspace --no-deps --all-features
@@ -89,6 +89,8 @@ jobs:
           trap 'docker stop flow-js' EXIT
           timeout 30 bash -c 'until docker exec flow-js wget -qO- http://127.0.0.1:8222/healthz; do sleep 1; done'
           cargo test --locked -p nats-es-flow --test jetstream -- --ignored
+          cargo test --locked -p nats-es-flow --test driver -- --ignored
+          cargo run --locked -p cqrs-es-flow-runtime --example workspaces
 
   # The drivers create isolated databases, stop servers and promote a standby.
   # Keep these fault injections separate from the SQLx service above.

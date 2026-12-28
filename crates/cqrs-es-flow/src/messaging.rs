@@ -8,8 +8,12 @@
 
 mod codec;
 mod contract;
+pub mod delivery;
 mod inbox;
+pub mod observation;
 mod outbox;
+pub mod publication;
+pub mod recoverable;
 pub use codec::*;
 pub use contract::*;
 pub use inbox::*;

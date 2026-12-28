@@ -10,6 +10,14 @@ The workspace libraries share a version and are released together.
 
 ### Added
 
+* Recoverable commands with application-defined recovery, fenced PostgreSQL leases,
+  replay, result sweeps and opt-in command storage.
+* JetStream durable verification, keyed workers, dead-letter recovery and redrive.
+* Multi-fact mapping and transactional repair with version 2 violation history.
+  The outbox remains at version 1.
+* Optional worker supervision in the new `cqrs-es-flow-runtime` crate and a
+  [standalone example](docs/recoverable-messaging.md).
+
 * `postgres_es_flow::messaging` now migrates the outbox, inbox and violation
   records together or individually. Services can adopt existing tables in
   their own transaction and check the outbox with `verify_outbox`.

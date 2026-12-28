@@ -6,6 +6,9 @@ commands across aggregates, and run scheduled actions that survive a restart. Th
 backend integrates with the standard [postgres-es](https://crates.io/crates/postgres-es) 0.5 event
 store through a database trigger.
 
+See [recoverable commands and mapped facts](docs/recoverable-messaging.md) for independent
+effects, JetStream workers, repair and the standalone provisioning example.
+
 ## What it does
 
 In cqrs-es, in-process query dispatch happens after the event is committed. If the process stops

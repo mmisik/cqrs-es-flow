@@ -1,0 +1,28 @@
+[package]
+name = "cqrs-es-flow-runtime"
+description = "Optional worker supervision and messaging loops for cqrs-es-flow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cqrs-es-flow.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+nats-es-flow = { path = "../nats-es-flow" }
+postgres-es-flow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+async-nats.workspace = true

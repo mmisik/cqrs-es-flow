@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/cqrs-es-flow",
+    "crates/cqrs-es-flow-runtime",
     "crates/cqrs-es-flow-derive",
     "crates/cqrs-es-flow-macros",
     "crates/cqrs-es-flow-snapshot",

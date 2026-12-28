@@ -29,12 +29,34 @@ const OUTBOX: Component = Component {
 };
 const VIOLATIONS: Component = Component {
     name: "violations",
+    migrations: &[
+        Migration {
+            version: 1,
+            description: "violations",
+            sql: include_str!("0001_violations.sql"),
+        },
+        Migration {
+            version: 2,
+            description: "violation resolution",
+            sql: include_str!("0002_violations.sql"),
+        },
+    ],
+};
+const COMMANDS: Component = Component {
+    name: "commands",
     migrations: &[Migration {
         version: 1,
-        description: "violations",
-        sql: include_str!("0001_violations.sql"),
+        description: "recoverable commands",
+        sql: include_str!("0001_commands.sql"),
     }],
 };
+/// Opt in to the recoverable command inbox independently of transactional messaging.
+pub async fn migrate_commands<'a>(
+    db: impl Acquire<'a, Database = Postgres>,
+) -> Result<(), FlowError> {
+    install(db, &[COMMANDS]).await
+}
+
 const INBOX: Component = Component {
     name: "inbox",
     migrations: &[Migration {
@@ -188,6 +210,14 @@ async fn apply(conn: &mut PgConnection, component: &Component) -> Result<(), Flo
 
 // IF NOT EXISTS alone would silently adopt older, incompatible manual installations.
 async fn check_schema(conn: &mut PgConnection, name: &str) -> Result<(), FlowError> {
+    if name == "commands" {
+        return super::Commands::verify_tables(
+            conn,
+            "flow_command_inbox",
+            "flow_command_violations",
+        )
+        .await;
+    }
     let compatible: bool = sqlx::query_scalar(include_str!("compatible.sql"))
         .bind(name)
         .fetch_one(conn)

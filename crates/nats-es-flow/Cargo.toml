@@ -13,18 +13,19 @@ authors.workspace = true
 include = ["src/**/*", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 async-nats.workspace = true
 cqrs-es-flow.workspace = true
 futures.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-cqrs-es-flow = { workspace = true, features = ["macros"] }
+cqrs-es-flow = { workspace = true, features = ["macros","mem"] }
 postgres-es-flow.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sqlx.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ WITH required(component, relation, pk, columns) AS (VALUES
         'token uuid?', 'attempts bigint', 'published_at timestamp with time zone?']),
     ('violations', 'flow_integration_violations', 'PRIMARY KEY (subscription, event_id)', ARRAY[
         'subscription text', 'event_id uuid', 'aggregate_type text', 'aggregate_id text',
-        'sequence bigint', 'event_type text', 'reason text', 'recorded_at timestamp with time zone']),
+        'sequence bigint', 'event_type text', 'reason text', 'recorded_at timestamp with time zone','id bigint','resolved_at timestamp with time zone?','resolution text?','resolution_reason text?']),
     ('inbox', 'flow_integration_receipts', 'PRIMARY KEY (consumer, message_id)', ARRAY[
         'consumer text', 'message_id uuid', 'wire_hash bytea']),
     ('inbox', 'flow_integration_inbox', 'PRIMARY KEY (consumer, key_hash)', ARRAY[

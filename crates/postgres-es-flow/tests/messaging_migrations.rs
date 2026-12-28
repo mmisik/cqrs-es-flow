@@ -106,6 +106,7 @@ async fn concurrent_partial_and_full_installs_coexist_with_core(pool: PgPool) {
             "inbox:1:6dc4d23fc49625511510c4e66a64354c3222519aca5639f9b55cadc17f61404b",
             "outbox:1:a0aa6964972061343e8d28c210cfeda6318d359e65e01c79099b42e09932c146",
             "violations:1:cc3086ef892e0abdccb59b1572edde6660711a77441401941c1d5d08a96838e3",
+            "violations:2:13bd688ece26f14b25ab4ccffa1d09b21326e37a22ad677e9925d0a8d511d3b7",
         ]
     );
 }

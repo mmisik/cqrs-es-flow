@@ -1,0 +1,420 @@
+//! Transactional multi-fact mapping and operator repair contracts.
+use super::{BoxError, Envelope, Violation};
+use crate::{Filter, LogEvent};
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+/// Unvalidated fact. Its position in the mapping determines its stable id.
+pub struct Draft {
+    /// Registered message kind.
+    pub kind: &'static str,
+    /// Registered schema.
+    pub version: u16,
+    /// Serialized business body.
+    pub body: serde_json::Value,
+    /// None inherits the source event time.
+    pub occurred_at: Option<DateTime<Utc>>,
+}
+
+/// Result for one public event.
+pub enum Mapped {
+    /// Nonempty, deterministically ordered, staged atomically.
+    Facts(Vec<Draft>),
+    /// Intentional omission with a bounded reason.
+    Nothing(&'static str),
+}
+
+/// Never include source bytes in diagnostics.
+pub enum MapError {
+    /// Record a violation and advance.
+    Malformed(&'static str),
+    /// Roll back and retry.
+    Failed(BoxError),
+}
+
+/// Select by name before decoding. Use the same mapping in live, drain and repair.
+pub trait Mapping: Send + Sync + 'static {
+    /// Stable checkpoint name.
+    const SUBSCRIPTION: &'static str;
+    /// Transactional lookup connection.
+    type Connection: Send;
+    /// Selected event discriminator.
+    type Public: Send;
+    /// Events visible to this subscription.
+    fn filter(&self) -> Filter;
+    /// None skips private events without decoding.
+    fn public(&self, aggregate: &str, event: &str) -> Option<Self::Public>;
+    /// Use the checkpoint transaction for all lookups. Never read wall time.
+    fn map(
+        &self,
+        public: Self::Public,
+        event: &LogEvent,
+        conn: &mut Self::Connection,
+    ) -> impl Future<Output = Result<Mapped, MapError>> + Send;
+}
+
+/// One registry and byte limit for all publication paths.
+pub trait FactRegistry: Send + Sync {
+    /// Validate, derive the standard event id, encode and enforce the wire limit.
+    fn prepare(&self, event: &LogEvent, index: usize, draft: Draft) -> Result<Envelope, MapError>;
+    /// True if publishing after a successor would break ordering.
+    fn ordered(&self, fact: &Envelope) -> bool;
+}
+
+/// Evidence for the ordered repair decision.
+pub enum LaterFact {
+    /// Refuse repair.
+    Published,
+    /// Only valid with complete, unpurged evidence of no published successor.
+    NotPublished,
+    /// Required on a miss when retention can purge history. Scan later events.
+    Unknown,
+}
+
+/// Audit outcome.
+pub enum Resolution {
+    /// Staged in this transaction.
+    Repaired,
+    /// Explicit operator decision.
+    Dismissed,
+}
+
+/// Violation metadata, excluding event contents.
+pub struct Record {
+    /// Store key.
+    pub id: i64,
+    /// May be absent on legacy rows.
+    pub subscription: Option<String>,
+    /// May be absent on legacy rows.
+    pub event_id: Option<Uuid>,
+    /// Aggregate type.
+    pub aggregate_type: String,
+    /// Aggregate instance.
+    pub aggregate_id: String,
+    /// Aggregate version.
+    pub sequence: u64,
+    /// Source type discriminator.
+    pub event_type: String,
+    /// Safe failure code.
+    pub reason: String,
+    /// Database timestamp.
+    pub detected_at: DateTime<Utc>,
+    /// Resolution, timestamp and operator explanation if closed.
+    pub resolution: Option<(Resolution, DateTime<Utc>, String)>,
+}
+
+/// Keep the row lock until staging and resolution commit together.
+pub trait ViolationStore: Send + Sync {
+    /// Caller-owned transaction.
+    type Connection: Send;
+    /// Record metadata only.
+    fn record(
+        &self,
+        conn: &mut Self::Connection,
+        violation: Violation<'_>,
+    ) -> impl Future<Output = Result<(), BoxError>> + Send;
+    /// Bounded operator query.
+    fn list(
+        &self,
+        open_only: bool,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<Record>, BoxError>> + Send;
+    /// Lock by id before inspecting resolution.
+    fn lock(
+        &self,
+        conn: &mut Self::Connection,
+        id: i64,
+    ) -> impl Future<Output = Result<Option<Record>, BoxError>> + Send;
+    /// Reload the source to verify identity, erasure and current translation.
+    fn source(
+        &self,
+        conn: &mut Self::Connection,
+        record: &Record,
+    ) -> impl Future<Output = Result<Option<LogEvent>, BoxError>> + Send;
+    /// Check publication evidence for this aggregate.
+    fn later_fact(
+        &self,
+        conn: &mut Self::Connection,
+        record: &Record,
+        fact: &Envelope,
+    ) -> impl Future<Output = Result<LaterFact, BoxError>> + Send;
+    /// Page this aggregate in ascending sequence after the exclusive cursor.
+    /// Exclude open and dismissed violations for this subscription only.
+    /// Keep repaired events. On Unknown, retranslate until exhausted and
+    /// refuse any successor facts or erased events. Propagate lookup failures.
+    fn later_events(
+        &self,
+        conn: &mut Self::Connection,
+        record: &Record,
+        subscription: &str,
+        after: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<LogEvent>, BoxError>> + Send;
+    /// Close an open row once.
+    fn resolve(
+        &self,
+        conn: &mut Self::Connection,
+        id: i64,
+        resolution: Resolution,
+        reason: &str,
+    ) -> impl Future<Output = Result<(), BoxError>> + Send;
+}
+
+use super::{Codec, Message, Registry, encode_checked};
+
+/// Typed entry in a publisher's contract list.
+#[derive(Clone, Copy)]
+pub struct Entry {
+    kind: &'static str,
+    version: u16,
+    ordered: bool,
+    accepts: fn(&Envelope) -> bool,
+    build: fn(&str, &LogEvent, u32, Draft) -> Result<Envelope, MapError>,
+}
+impl Entry {
+    /// Register a type and whether late repair must preserve aggregate order.
+    pub fn new<M: Message>(ordered: bool) -> Self {
+        Self {
+            kind: M::KIND,
+            version: M::VERSION,
+            ordered,
+            accepts: |m| m.decode::<M>().is_some(),
+            build: |source, event, index, draft| {
+                let body: M = serde_json::from_value(draft.body)
+                    .map_err(|_| MapError::Malformed("undecodable"))?;
+                if !body.valid() {
+                    return Err(MapError::Malformed("invalid_contract"));
+                }
+                let mut env = Envelope::from_event(source, event, index, &body)
+                    .map_err(|_| MapError::Malformed("invalid_event"))?
+                    .ok_or(MapError::Malformed("erased"))?;
+                if let (Some(origin), Some(at)) = (&mut env.event, draft.occurred_at) {
+                    origin.occurred_at = at
+                }
+                Ok(env)
+            },
+        }
+    }
+}
+/// Share across mappings, operator actions and relay.
+#[derive(Clone)]
+pub struct Facts {
+    source: String,
+    entries: Vec<Entry>,
+    limit: usize,
+    codec: Codec,
+}
+impl Facts {
+    /// Reject ambiguous or incomplete registration.
+    pub fn new(
+        source: &str,
+        entries: Vec<Entry>,
+        limit: usize,
+        codec: Codec,
+    ) -> Result<Self, BoxError> {
+        if source.trim().is_empty()
+            || entries.is_empty()
+            || limit == 0
+            || entries.iter().enumerate().any(|(i, e)| {
+                e.kind.is_empty()
+                    || e.version == 0
+                    || entries[..i]
+                        .iter()
+                        .any(|p| p.kind == e.kind && p.version == e.version)
+            })
+        {
+            return Err("invalid facts registration".into());
+        }
+        Ok(Self {
+            source: source.into(),
+            entries,
+            limit,
+            codec,
+        })
+    }
+    fn entry(&self, kind: &str, version: u16) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|e| e.kind == kind && e.version == version)
+    }
+}
+impl Registry for Facts {
+    fn accepts(&self, m: &Envelope) -> bool {
+        m.source == self.source
+            && self
+                .entry(&m.kind, m.version)
+                .is_some_and(|e| (e.accepts)(m))
+    }
+    fn codec(&self) -> Codec {
+        self.codec
+    }
+}
+impl FactRegistry for Facts {
+    fn ordered(&self, m: &Envelope) -> bool {
+        self.entry(&m.kind, m.version).is_some_and(|e| e.ordered)
+    }
+    fn prepare(&self, event: &LogEvent, index: usize, draft: Draft) -> Result<Envelope, MapError> {
+        let entry = self
+            .entry(draft.kind, draft.version)
+            .ok_or(MapError::Malformed("unknown_fact"))?;
+        let m = (entry.build)(
+            &self.source,
+            event,
+            index
+                .try_into()
+                .map_err(|_| MapError::Malformed("too_many_facts"))?,
+            draft,
+        )?;
+        let bytes =
+            encode_checked(self, &m).map_err(|_| MapError::Failed("fact codec failed".into()))?;
+        if bytes.len() > self.limit {
+            return Err(MapError::Malformed("oversized"));
+        }
+        Ok(m)
+    }
+}
+/// One deterministic translation, shared by live subscriptions and repair.
+pub enum Translation {
+    /// No public output.
+    Nothing(&'static str),
+    /// Tombstone, whose previous output is unknown.
+    Erased,
+    /// Permanent error, safe code only.
+    Invalid(&'static str),
+    /// All messages validated before the first write.
+    Facts(Vec<Envelope>),
+}
+/// A stable mapping bound to the publisher definition.
+pub struct Translator<M, R> {
+    /// Application mapping.
+    pub mapping: M,
+    /// Shared wire registry.
+    pub facts: R,
+}
+impl<M: Mapping, R: FactRegistry> Translator<M, R> {
+    /// Inspect names before decoding. Do not expose application error details.
+    pub async fn translate(
+        &self,
+        c: &mut M::Connection,
+        e: &LogEvent,
+    ) -> Result<Translation, BoxError> {
+        if !self.mapping.filter().matches(e) {
+            return Ok(Translation::Nothing("filtered"));
+        }
+        if e.erased {
+            return Ok(Translation::Erased);
+        }
+        let Some(public) = self.mapping.public(&e.aggregate_type, &e.event_type) else {
+            return Ok(Translation::Nothing("private"));
+        };
+        let mapped = self.mapping.map(public, e, c).await.and_then(|m| match m {
+            Mapped::Nothing(reason) if !reason.is_empty() => Ok(Translation::Nothing(reason)),
+            Mapped::Facts(v) if !v.is_empty() => v
+                .into_iter()
+                .enumerate()
+                .map(|(i, d)| self.facts.prepare(e, i, d))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Translation::Facts),
+            _ => Err(MapError::Malformed("empty_mapping")),
+        });
+        match mapped {
+            Ok(t) => Ok(t),
+            Err(MapError::Malformed(code)) => Ok(Translation::Invalid(code)),
+            Err(MapError::Failed(_)) => Err("translation unavailable".into()),
+        }
+    }
+    /// Resolve a locked row to a complete publication plan. Caller owns commit.
+    pub async fn plan(
+        &self,
+        c: &mut M::Connection,
+        store: &impl ViolationStore<Connection = M::Connection>,
+        row: &Record,
+    ) -> Result<Result<Vec<Envelope>, Refusal>, BoxError> {
+        if row.resolution.is_some() {
+            return Ok(Err(Refusal::Closed));
+        }
+        if row.subscription.as_deref() != Some(M::SUBSCRIPTION) {
+            return Ok(Err(Refusal::Subscription));
+        }
+        let Some(e) = store.source(c, row).await? else {
+            return Ok(Err(Refusal::Missing));
+        };
+        if row.event_id.is_none()
+            || e.event_id != row.event_id
+            || e.aggregate_type != row.aggregate_type
+            || e.aggregate_id != row.aggregate_id
+            || e.sequence != row.sequence
+            || e.event_type != row.event_type
+        {
+            return Ok(Err(Refusal::Mismatch));
+        }
+        let facts = match self.translate(c, &e).await? {
+            Translation::Facts(v) => v,
+            Translation::Erased => return Ok(Err(Refusal::Erased)),
+            Translation::Invalid(_) => return Ok(Err(Refusal::Malformed)),
+            Translation::Nothing(_) => return Ok(Err(Refusal::NoFact)),
+        };
+        let mut scan = false;
+        for fact in facts.iter().filter(|f| self.facts.ordered(f)) {
+            match store.later_fact(c, row, fact).await? {
+                LaterFact::Published => return Ok(Err(Refusal::Superseded)),
+                LaterFact::Unknown => scan = true,
+                LaterFact::NotPublished => {}
+            }
+        }
+        if scan {
+            let mut after = e.sequence;
+            loop {
+                let page = store
+                    .later_events(c, row, M::SUBSCRIPTION, after, 128)
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                for later in page {
+                    if later.sequence <= after {
+                        return Err("invalid event cursor".into());
+                    }
+                    after = later.sequence;
+                    if matches!(
+                        self.translate(c, &later).await?,
+                        Translation::Facts(_) | Translation::Erased
+                    ) {
+                        return Ok(Err(Refusal::Superseded));
+                    }
+                }
+            }
+        }
+        Ok(Ok(facts))
+    }
+}
+/// Payload-free operator response.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// No row or source.
+    Missing,
+    /// Already resolved.
+    Closed,
+    /// Unknown subscription.
+    Subscription,
+    /// Changed source identity.
+    Mismatch,
+    /// Source was erased.
+    Erased,
+    /// Still invalid.
+    Malformed,
+    /// No public output.
+    NoFact,
+    /// Repair could publish out of order.
+    Superseded,
+}
+impl<'a> Violation<'a> {
+    /// Build a metadata-only violation for a custom store.
+    pub fn mapped(subscription: &'a str, event: &'a LogEvent, reason: &'static str) -> Self {
+        Self {
+            subscription,
+            event,
+            reason,
+        }
+    }
+}
