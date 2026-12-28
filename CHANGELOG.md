@@ -10,6 +10,11 @@ The workspace libraries share a version and are released together.
 
 ### Added
 
+* Subscription stall tracking with separate parked and retry reports.
+* Outbox backlog, age and reason-level violation statistics with zero resets,
+  and a relay callback for failed broker calls.
+* Reusable recoverable command and publication checks under the `conformance` feature.
+
 * Recoverable commands with application-defined recovery, fenced PostgreSQL leases,
   replay, result sweeps and opt-in command storage.
 * JetStream durable verification, keyed workers, dead-letter recovery and redrive.

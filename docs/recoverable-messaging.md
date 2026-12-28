@@ -104,6 +104,79 @@ A later fact or erased event blocks ordered repair. Dismissal records a decision
 publishing. Do not purge unpublished facts. Retain the command ledger, evidence, log and
 archive for the entire replay and repair horizon required by your application.
 
-The default observer emits flow_* metrics. Use a custom Observe implementation for other
-names. Keep Samples across refreshes and call refresh_publications for publisher gauges.
-Successful refreshes clear vanished labels. A failed query must not clear an alert.
+## Monitor a worker
+
+Keep one `cqrs_es_flow_runtime::StallTracker` per worker. Feed it a full poll from
+`postgres_es_flow::messaging::subscription_health` with a positive backlog cap.
+The sample type is shared with `cqrs_es_flow::messaging::health`. Other adapters
+can populate it directly. No PostgreSQL dependency is required by the runtime.
+
+```rust
+use cqrs_es_flow_runtime::StallTracker;
+use postgres_es_flow::messaging::subscription_health;
+use std::time::{Duration, Instant};
+
+// Construct once outside the polling loop.
+let mut tracker = StallTracker::new(Duration::from_secs(90));
+
+// At each successful poll, using the worker's registered names.
+let sample = subscription_health(&pool, &names, 100_001).await?;
+let report = tracker.assess(&sample, Instant::now());
+```
+
+A subscription stalls only when its checkpoint is unchanged for **longer** than
+the bound while it has a backlog. Allow for handler timeout, batch budget and
+polling interval. Progress in either cursor field resets the timer. Parking takes
+precedence over backoff. Both clear the timer, as do an empty backlog and removal
+from the worker. A failed poll should skip assessment. Passing an empty slice tells
+the tracker that the worker has no subscriptions. The application decides when to
+alert, suppress a heartbeat or fail readiness.
+
+## Observe publication
+
+Keep `Samples` for command gauges. Use `refresh_publications` for age and open
+violations alone. For a detailed report, use one `OutboxSamples` per store and
+observer, and call `samples.refresh(&store, &observer).await?` on each poll.
+These types are re-exported by `cqrs_es_flow_runtime`.
+
+`PgMessaging` implements `OutboxHealth::snapshot` on the standard outbox and
+violation tables. A single statement reads all unpublished rows, including leased
+and delayed work, and groups retained and unresolved violations by reason.
+Custom stores should supply an equally consistent snapshot and use bounded
+reason codes. An empty outbox reports zero age. A successful refresh emits
+zero for vanished reasons. A failed read emits nothing.
+
+The default `Metrics` observer publishes these additional signals. Existing
+`Observe` implementations can override the three optional callbacks.
+
+| Metric | Meaning | Callback |
+| --- | --- | --- |
+| `flow_outbox_unpublished` | Pending rows | `unpublished` |
+| `flow_violations_recorded` | Retained rows by reason | `violations` |
+| `flow_violations_open_by_reason` | Unresolved rows by reason | `violations` |
+| `flow_publish_failures_total` | Failed broker calls in this process | `publish_failed` |
+
+Read the database gauges once per logical store when aggregating replicas.
+The runtime relay uses `publish_one_observed`. It counts a failed broker call
+even if recording its retry fails. A lease claim or malformed row alone does
+not count. The original `publish_one` remains available without observation.
+
+## Check a custom adapter
+
+Enable `conformance` on `cqrs-es-flow` in your test dependencies. Use disposable
+stores only. The fixtures reset data, expire leases and remove published rows.
+The command cases intentionally catch panics to simulate crashes and require
+a test profile with unwinding enabled.
+
+1. Implement `cqrs_es_flow::conformance::messaging::CommandFixture` for a store
+   implementing `Commit`. Give each case an empty inbox and violation history.
+   Advance lease and retry deadlines without sleeping. Call `commands(&mut fixture).await`
+   to exercise all four scenarios. See the [memory fixture](../crates/cqrs-es-flow/tests/recoverable.rs)
+   and [PostgreSQL fixture](../crates/postgres-es-flow/tests/messaging_conformance.rs).
+2. Implement `PublicationFixture` around a real two-fact ordered mapping and its
+   violation store. Run `transactional_publication` on a fresh log with one event,
+   then `ordered_repair` on a separate log with two events for the same aggregate.
+   The [PostgreSQL example](../crates/postgres-es-flow/tests/publication.rs) shows
+   how to induce a conflict and purge published rows without losing the source.
+3. Keep application-specific envelope, admission, transport and schema tests.
+   The core fixtures exercise store semantics using synthetic contracts.
