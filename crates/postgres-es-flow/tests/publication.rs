@@ -175,3 +175,62 @@ async fn retained_history_and_subscription_scope(pool: PgPool) -> Result<(), Box
     );
     Ok(())
 }
+
+/// A whole page of private events must not hide a later ordered fact.
+/// Open and dismissed rows are skipped only for the matching subscription.
+#[sqlx::test(migrations = false)]
+async fn fallback_pages_and_resolutions(pool: PgPool) -> Result<(), BoxError> {
+    let p = setup(&pool).await;
+    let first = event(&pool, 1).await;
+    sqlx::query("INSERT INTO flow_log(aggregate_type,aggregate_id,sequence,event_type,event_version,payload,metadata,event_id)
+        SELECT 'Channel','one',n,'Private','1','{}','{}',gen_random_uuid()
+        FROM generate_series(2,129) n").execute(&pool).await?;
+    let later = event(&pool, 130).await;
+    let mut c = pool.acquire().await?;
+    p.store
+        .record(&mut c, Violation::mapped("pair", &first, "invalid"))
+        .await?;
+    let row = p.store.list(true, 1).await?.remove(0);
+    assert!(matches!(
+        p.translator.plan(&mut c, &p.store, &row).await?,
+        Err(Refusal::Superseded)
+    ));
+    p.store
+        .record(&mut c, Violation::mapped("pair", &later, "invalid"))
+        .await?;
+    let other = p.store.list(true, 2).await?.remove(1);
+    assert!(p.translator.plan(&mut c, &p.store, &row).await?.is_ok());
+    // Explore each possible resolution from the same unresolved state.
+    let mut tx = pool.begin().await?;
+    p.resolve(&mut tx, other.id, Resolution::Dismissed, "ignored")
+        .await?
+        .unwrap();
+    assert!(p.translator.plan(&mut tx, &p.store, &row).await?.is_ok());
+    tx.rollback().await?;
+    p.resolve(&mut c, other.id, Resolution::Repaired, "fixed")
+        .await?
+        .unwrap();
+    assert!(matches!(
+        p.translator.plan(&mut c, &p.store, &row).await?,
+        Err(Refusal::Superseded)
+    ));
+    Ok(())
+}
+#[sqlx::test(migrations = false)]
+async fn erased_successor_is_unsafe(pool: PgPool) -> Result<(), BoxError> {
+    let p = setup(&pool).await;
+    let first = event(&pool, 1).await;
+    sqlx::query("INSERT INTO flow_log(aggregate_type,aggregate_id,sequence,event_type,event_version,payload,metadata,event_id,erased)
+         VALUES('Channel','one',2,'Changed','1','null','{}',gen_random_uuid(),true)").execute(&pool).await?;
+    let mut c = pool.acquire().await?;
+    p.store
+        .record(&mut c, Violation::mapped("pair", &first, "invalid"))
+        .await?;
+    let row = p.store.list(true, 1).await?.remove(0);
+    assert_eq!(
+        p.resolve(&mut c, row.id, Resolution::Repaired, "fixed")
+            .await?,
+        Err(Refusal::Superseded)
+    );
+    Ok(())
+}
