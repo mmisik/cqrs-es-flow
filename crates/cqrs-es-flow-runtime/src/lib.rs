@@ -1,9 +1,11 @@
 //! Optional supervision. Store and transport implementations belong to the caller.
+mod health;
 use cqrs_es_flow::{
     RetryPolicy,
     messaging::{recoverable::*, *},
 };
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+pub use health::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,

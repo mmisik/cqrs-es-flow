@@ -9,6 +9,7 @@
 mod codec;
 mod contract;
 pub mod delivery;
+pub mod health;
 mod inbox;
 pub mod observation;
 mod outbox;
