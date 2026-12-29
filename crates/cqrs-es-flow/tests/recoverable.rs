@@ -62,8 +62,8 @@ mod unit {
             BoxError, Codec, Envelope, Message, Publication, PublishOutcome, Publisher, Registry,
             Relay, Violation,
             observation::{
-                Event, Observe, OutboxHealth, OutboxSamples, OutboxSnapshot, PublicationHealth,
-                ViolationCounts, refresh_publications,
+                Event, Failure, Observe, OutboxHealth, OutboxSamples, OutboxSnapshot,
+                PublicationHealth, ViolationCounts, refresh_publications,
             },
             publication::{
                 Draft, FactRegistry, LaterFact, MapError, Mapped, Mapping, Record, Refusal,
@@ -124,6 +124,15 @@ mod unit {
                 Event::Gauge(gauge, value) => format!("gauge:{gauge:?}={value}"),
                 Event::Decision(route, action) => format!("decision:{route}:{action:?}"),
                 Event::TransientFailure(route, code) => format!("transient:{route}:{code}"),
+                Event::DeliveryFailed(route, Failure::Panicked) => format!("panicked:{route}"),
+                Event::DeliveryFailed(route, Failure::Error(error)) => {
+                    format!("delivery_failed:{route}:{error}")
+                }
+                Event::RenewFailed(route) => format!("renew_failed:{route}"),
+                Event::ProgressFailed(route) => format!("progress_failed:{route}"),
+                Event::Archived(route, code) => format!("archived:{route}:{code}"),
+                Event::ArchiveFailed(route, code, _) => format!("archive_failed:{route}:{code}"),
+                Event::SettleFailed(route, _) => format!("settle_failed:{route}"),
                 Event::Published => "published".into(),
                 Event::PublishFailed => "publish_failed".into(),
                 Event::ClaimLost => "claim_lost".into(),
@@ -270,6 +279,64 @@ mod unit {
                 "transient:ping:lookup_down",
             ]
         );
+        Ok(())
+    }
+
+    /// A standby may run an older version than the active service. It must hand back a
+    /// delivery it cannot decode or authorize, even past the malformed budget.
+    #[tokio::test]
+    async fn standby_never_judges_a_delivery() -> Result<(), BoxError> {
+        struct Gate(bool);
+        impl Admission<Envelope> for Gate {
+            fn authorized(&self, _: &Envelope) -> bool {
+                false
+            }
+            async fn writable(&self) -> bool {
+                self.0
+            }
+            async fn around<T: Send>(
+                &self,
+                _: &Envelope,
+                _: Lease,
+                run: impl Future<Output = T> + Send,
+            ) -> Result<T, AdmissionError> {
+                Ok(run.await)
+            }
+        }
+        let forged = serde_json::to_vec(&Envelope::new("cli", Uuid::new_v4(), "k1", &Ping(1))?)?;
+        for (raw, active) in [
+            (b"not json".as_slice(), Action::Invalid),
+            (forged.as_slice(), Action::SourceViolation),
+        ] {
+            for (open, expected) in [
+                (false, Action::Retry(Duration::from_secs(30))),
+                (true, active),
+            ] {
+                let exec = Executor {
+                    protocol: JsonProtocol::<Ping, Ping, 7>::new("svc"),
+                    handler: Handler {
+                        key_err: None,
+                        transient_on_execute: false,
+                    },
+                    admission: Gate(open),
+                    policy: Policy::default(),
+                };
+                let handled = exec
+                    .handle(
+                        &MemoryCommands::default(),
+                        &Sink { fail: false },
+                        cqrs_es_flow::messaging::recoverable::Input {
+                            raw,
+                            deliveries: 50,
+                            owner: Uuid::new_v4(),
+                            replay: None,
+                        },
+                        &Recorder::new(),
+                    )
+                    .await?;
+                assert_eq!(handled.action, expected, "open={open}");
+            }
+        }
         Ok(())
     }
 

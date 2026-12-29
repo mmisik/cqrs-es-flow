@@ -150,7 +150,8 @@ pub trait CommandHandler: Send + Sync + 'static {
 pub trait Admission<M>: Send + Sync {
     /// Check the declared source against this route before touching storage.
     fn authorized(&self, message: &M) -> bool;
-    /// Recheck before writing. A closed gate means standby.
+    /// Checked before decoding and again before the claim. A closed gate means standby: the
+    /// delivery is retried later and never judged, archived or claimed.
     fn writable(&self) -> impl Future<Output = bool> + Send;
     /// Run before every claim, including replay. Acquire application leases here.
     /// Reject without polling the future or await it once and release on return.

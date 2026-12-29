@@ -2,7 +2,7 @@
 use super::*;
 use cqrs_es_flow::messaging::{
     delivery::*,
-    observation::{Event, Observe},
+    observation::{Event, Failure, Observe},
     recoverable::*,
 };
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -35,17 +35,21 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn keep_renewing<R: Future<Output = ()>>(
+async fn keep_renewing<R: Future<Output = Result<(), BoxError>>>(
     interval: Duration,
     renewal_timeout: Duration,
     probe_id: Option<Uuid>,
     renew: impl Fn(Option<Uuid>) -> R,
+    failed: impl Fn(),
 ) -> Infallible {
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        let _ = tokio::time::timeout(renewal_timeout, renew(probe_id)).await;
+        let renewed = tokio::time::timeout(renewal_timeout, renew(probe_id)).await;
+        if !matches!(renewed, Ok(Ok(()))) {
+            failed();
+        }
     }
 }
 
@@ -115,7 +119,14 @@ async fn classify_command(
 ) -> (Option<Uuid>, Settlement, bool) {
     let (message_id, action) = match outcome {
         Some(Ok(handled)) => (handled.message_id, handled.action),
-        _ => (None, Action::Retry(durable.retry)),
+        failed => {
+            let failure = match &failed {
+                Some(Err(error)) => Failure::Error(error),
+                _ => Failure::Panicked,
+            };
+            observer.event(Event::DeliveryFailed(route, failure));
+            (None, Action::Retry(durable.retry))
+        }
     };
     observer.event(Event::Decision(route, action));
     let mut confirmed = false;
@@ -370,7 +381,7 @@ impl Driver {
             }
         }
     }
-    async fn protect<T, F: Future<Output = T>, R: Future<Output = ()>>(
+    async fn protect<T, F: Future<Output = T>, R: Future<Output = Result<(), BoxError>>>(
         &self,
         message: &Message,
         ack_wait: Duration,
@@ -385,6 +396,8 @@ impl Driver {
             let renewal_timeout = self.durable.renewal.min(interval);
             let progress_message = message.clone();
             let progress = Arc::clone(&self.progress);
+            let observer = Arc::clone(&self.observer);
+            let route = self.durable.filter.clone();
             // Broker progress acks and heartbeats run on a separate abort-on-drop task so a
             // stalled ack never delays handler polling or database lease renewal.
             let _broker_keepalive = AbortOnDrop(tokio::spawn(async move {
@@ -394,18 +407,24 @@ impl Driver {
                 loop {
                     ticks.tick().await;
                     progress();
-                    let _ = tokio::time::timeout(
+                    let sent = tokio::time::timeout(
                         interval,
                         progress_message.ack_with(AckKind::Progress),
                     )
                     .await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        observer.event(Event::ProgressFailed(&route));
+                    }
                 }
             }));
             let work = async {
                 let _guard = self.gate.acquire(ordering_key).await;
                 work.await
             };
-            let renew_loop = keep_renewing(interval, renewal_timeout, probe_id, renew);
+            let renew_loop = keep_renewing(interval, renewal_timeout, probe_id, renew, || {
+                self.observer
+                    .event(Event::RenewFailed(&self.durable.filter));
+            });
             tokio::select! {
                 value = work => (probe_id, value),
                 never = renew_loop => match never {},
@@ -425,8 +444,11 @@ impl Driver {
             Settlement::Ack => AckKind::Ack,
             Settlement::Retry(delay) => AckKind::Nak(Some(delay)),
             Settlement::Archive(code) => {
+                let route = self.durable.filter.as_str();
                 let archived = async {
-                    let archive = self.archive.as_deref().ok_or("no archive")?;
+                    let Some(archive) = self.archive.as_deref() else {
+                        return Ok(false);
+                    };
                     archive_dead_letter(
                         &self.js,
                         archive,
@@ -440,19 +462,30 @@ impl Driver {
                         &message.payload,
                         None,
                     )
-                    .await
+                    .await?;
+                    Ok::<_, BoxError>(true)
                 }
                 .await;
-                if archived.is_ok() {
-                    AckKind::Term
-                } else {
-                    // Also used when no archive is configured so bare callers keep retrying
-                    // on `archive_retry` instead of blocking on `park`.
-                    AckKind::Nak(Some(self.durable.archive_retry))
+                match archived {
+                    Ok(true) => {
+                        self.observer.event(Event::Archived(route, code));
+                        AckKind::Term
+                    }
+                    // No archive is configured, so bare callers keep retrying on
+                    // `archive_retry` instead of blocking on `park`.
+                    Ok(false) => AckKind::Nak(Some(self.durable.archive_retry)),
+                    Err(error) => {
+                        self.observer
+                            .event(Event::ArchiveFailed(route, code, &error));
+                        AckKind::Nak(Some(self.durable.archive_retry))
+                    }
                 }
             }
         };
-        let _ = message.ack_with(kind).await;
+        if let Err(error) = message.ack_with(kind).await {
+            self.observer
+                .event(Event::SettleFailed(&self.durable.filter, &error));
+        }
     }
     /// Commands receive only bytes, counter, owner and optional replay metadata.
     pub async fn commands<P, H, A>(
@@ -503,8 +536,9 @@ impl Driver {
                     probe,
                     |probe_id| async move {
                         if let Some(message_id) = probe_id {
-                            let _ = store.renew(Lease { message_id, owner }, ttl).await;
+                            store.renew(Lease { message_id, owner }, ttl).await?;
                         }
+                        Ok(())
                     },
                     work,
                 )
@@ -537,13 +571,25 @@ impl BareLoop for Driver {
         let (handler, probe) = (&handler, &probe);
         self.pump(|message, ack_wait| async move {
             let result = self
-                .protect(&message, ack_wait, ack_wait, probe, |_| async {}, async {
-                    handler(message.clone()).await
-                })
+                .protect(
+                    &message,
+                    ack_wait,
+                    ack_wait,
+                    probe,
+                    |_| async { Ok(()) },
+                    async { handler(message.clone()).await },
+                )
                 .await;
             let (message_id, settlement) = match result {
                 Some((probe_id, Ok(settlement))) => (probe_id, settlement),
-                _ => (None, Settlement::Retry(self.durable.retry)),
+                Some((_, Err(_))) => (None, Settlement::Retry(self.durable.retry)),
+                None => {
+                    self.observer.event(Event::DeliveryFailed(
+                        &self.durable.filter,
+                        Failure::Panicked,
+                    ));
+                    (None, Settlement::Retry(self.durable.retry))
+                }
             };
             self.settle(&message, message_id, settlement, false).await;
         })
@@ -819,6 +865,72 @@ mod tests {
         assert!(matches!(settlement, Settlement::Archive("poisoned")));
         assert!(confirmed);
         Ok(())
+    }
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+    impl Observe for Recorder {
+        fn event(&self, event: Event<'_>) {
+            let entry = match event {
+                Event::DeliveryFailed(route, Failure::Panicked) => format!("panicked {route}"),
+                Event::DeliveryFailed(route, Failure::Error(error)) => format!("{route}: {error}"),
+                Event::RenewFailed(route) => format!("renew {route}"),
+                _ => return,
+            };
+            self.0.lock().unwrap().push(entry);
+        }
+    }
+
+    #[tokio::test]
+    async fn retried_failures_reach_the_observer_with_their_cause() {
+        let durable = Durable::new("S", "C", TestCommand::ROUTE);
+        let store = MemoryCommands::default();
+        let observer = Recorder::default();
+        for outcome in [None, Some(Err("grant revoked".into()))] {
+            let (id, settlement, confirmed) = classify_command(
+                &store,
+                &observer,
+                &durable,
+                TestCommand::ROUTE,
+                b"raw",
+                outcome,
+            )
+            .await;
+            assert!(id.is_none() && !confirmed);
+            assert!(matches!(settlement, Settlement::Retry(delay) if delay == durable.retry));
+        }
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            ["panicked test.command", "test.command: grant revoked"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_errors_and_timeouts_are_reported() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let failures = std::sync::atomic::AtomicUsize::new(0);
+        let renewing = keep_renewing(
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            None,
+            |_| {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    match call {
+                        0 => Ok(()),
+                        1 => Err("database down".into()),
+                        _ => std::future::pending().await,
+                    }
+                }
+            },
+            || {
+                failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        let stopped = tokio::time::timeout(Duration::from_secs(35), renewing).await;
+        assert!(stopped.is_err());
+        assert_eq!(calls.into_inner(), 3);
+        assert_eq!(failures.into_inner(), 2);
     }
 
     #[test]

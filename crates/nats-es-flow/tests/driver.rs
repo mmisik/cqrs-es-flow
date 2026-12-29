@@ -1,7 +1,10 @@
 //! Run with a disposable JetStream service.
 use async_nats::jetstream::{self, consumer::pull, stream};
 use cqrs_es_flow::messaging::{
-    BoxError, Envelope, Message, Publisher, delivery::*, observation::NoopObserver, recoverable::*,
+    BoxError, Envelope, Message, Publisher,
+    delivery::*,
+    observation::{Event, Failure, NoopObserver, Observe},
+    recoverable::*,
 };
 use nats_es_flow::{JetStreamPublisher, driver::*};
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,23 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<String>>);
+impl Observe for Recorder {
+    fn event(&self, event: Event<'_>) {
+        let entry = match event {
+            Event::Archived(_, code) => format!("archived {code}"),
+            Event::ArchiveFailed(_, code, _) => format!("archive failed {code}"),
+            Event::DeliveryFailed(_, Failure::Panicked) => "panicked".into(),
+            _ => return,
+        };
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(entry);
+    }
+}
 
 struct Binary;
 impl Probe for Binary {
@@ -132,6 +152,10 @@ async fn full_archive_retains_original() -> Result<(), BoxError> {
         })
         .await?;
     driver.archive = Some(Arc::new(Archive(archive.clone())));
+    let recorder = Arc::new(Recorder::default());
+    driver.observer = recorder.clone();
+    let js = driver.js.clone();
+    let full = archive.clone();
     driver
         .js
         .publish(archive.clone(), vec![1].into())
@@ -147,17 +171,32 @@ async fn full_archive_retains_original() -> Result<(), BoxError> {
     let run = driver.drive(Binary, move |m| {
         let stop = stop.clone();
         let i = n.fetch_add(1, SeqCst);
+        let (js, full) = (js.clone(), full.clone());
         async move {
-            if i == 0 {
-                Ok::<_, BoxError>(Settlement::Archive("invalid"))
-            } else {
-                m.double_ack().await?;
-                stop.cancel();
-                Ok(Settlement::Settled)
+            match i {
+                0 => Ok::<_, BoxError>(Settlement::Archive("invalid")),
+                1 => panic!("handler bug"),
+                2 => {
+                    js.get_stream(&full).await?.purge().await?;
+                    js.publish(m.subject.clone(), vec![2].into()).await?.await?;
+                    Ok(Settlement::Archive("invalid"))
+                }
+                _ => {
+                    m.double_ack().await?;
+                    stop.cancel();
+                    Ok(Settlement::Settled)
+                }
             }
         }
     });
-    tokio::time::timeout(Duration::from_secs(10), run).await??;
+    tokio::time::timeout(Duration::from_secs(20), run).await??;
+    assert_eq!(
+        *recorder
+            .0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()),
+        ["archive failed invalid", "panicked", "archived invalid"]
+    );
     driver.js.delete_stream(name).await?;
     driver.js.delete_stream(archive).await?;
     Ok(())

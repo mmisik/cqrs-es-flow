@@ -8,8 +8,18 @@ The workspace libraries share a version and are released together.
 
 ## [Unreleased]
 
+### Changed
+
+* A closed write gate is checked before a command is decoded. A standby no longer
+  archives commands that it cannot decode or authorize.
+* `Publication::apply` includes the mapping or storage cause in its error, so
+  `flow_checkpoints.last_error` explains a parked subscription. Repair still
+  returns the safe reason only.
+
 ### Added
 
+* Observer events for failed deliveries, lease renewals, progress acknowledgements,
+  settlements and dead-letter archives.
 * Subscription stall tracking with separate parked and retry reports.
 * Outbox backlog, age and reason-level violation statistics with zero resets,
   and a relay callback for failed broker calls.

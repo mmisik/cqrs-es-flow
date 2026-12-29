@@ -185,7 +185,18 @@ The default `Metrics` observer maps `Event` and `Gauge` variants as follows:
 | `flow_results_swept_total` | Successful result publications | `Event::Swept(count)` |
 | `flow_command_decisions_total` | Command settlement decisions by route and action | `Event::Decision(route, action)` |
 | `flow_command_transient_total` | Transient command failures by route and safe code | `Event::TransientFailure(route, code)` |
+| `flow_delivery_failures_total` | Deliveries that panicked or returned an error, by route and reason | `Event::DeliveryFailed(route, failure)` |
+| `flow_lease_renewal_failures_total` | Lease renewals that failed or timed out | `Event::RenewFailed(route)` |
+| `flow_progress_failures_total` | Broker progress acknowledgements that failed or timed out | `Event::ProgressFailed(route)` |
+| `flow_dead_letters_archived_total` | Archived dead letters by route and safe code | `Event::Archived(route, code)` |
+| `flow_dead_letter_failures_total` | Dead letters the archive refused. Alert on this: the delivery stays queued | `Event::ArchiveFailed(route, code, error)` |
+| `flow_settle_failures_total` | Acknowledgements that could not be sent | `Event::SettleFailed(route, error)` |
 | `flow_worker_failed_total` | Unexpected worker exits | `Event::Failed(worker)` |
+
+The driver writes no logs. `DeliveryFailed`, `ArchiveFailed` and `SettleFailed` pass
+the error by reference so your observer can log it. The text may come from your
+application or a backend; `Metrics` never records it. A bare handler reports its own
+errors, so the driver emits only its panics.
 
 Read the database gauges once per logical store when aggregating replicas.
 The runtime relay uses `publish_one_observed`. It counts a failed broker call

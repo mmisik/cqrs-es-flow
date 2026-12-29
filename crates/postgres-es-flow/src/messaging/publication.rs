@@ -240,10 +240,13 @@ impl<
 > Publication<M, R, V>
 {
     async fn stage(&self, conn: &mut PgConnection, facts: &[Envelope]) -> Result<(), BoxError> {
-        let mut tx = conn.begin().await.map_err(|_| "fact stage begin failed")?;
+        let mut tx = conn
+            .begin()
+            .await
+            .map_err(|error| Unavailable::new("fact stage begin failed", error))?;
         for fact in facts {
             if let Err(error) = PgOutbox(&mut tx).stage(&self.translator.facts, fact).await {
-                let reason = match error {
+                let reason = match &error {
                     FlowError::Invalid(message)
                         if matches!(
                             message.as_str(),
@@ -252,22 +255,32 @@ impl<
                                 | "outbox identity conflict"
                         ) =>
                     {
-                        message
+                        return Err(message.as_str().into());
                     }
-                    FlowError::Invalid(_) => "fact stage rejected".into(),
-                    FlowError::Storage(_) => "fact stage storage failed".into(),
-                    FlowError::Serde(_) => "fact stage serialization failed".into(),
-                    _ => "fact stage failed".into(),
+                    FlowError::Invalid(_) => "fact stage rejected",
+                    FlowError::Storage(_) => "fact stage storage failed",
+                    FlowError::Serde(_) => "fact stage serialization failed",
+                    _ => "fact stage failed",
                 };
-                return Err(reason.into());
+                return Err(Unavailable::new(reason, error).into());
             }
         }
-        tx.commit().await.map_err(|_| "fact stage commit failed")?;
+        tx.commit()
+            .await
+            .map_err(|error| Unavailable::new("fact stage commit failed", error))?;
         Ok(())
     }
 
-    /// Apply inside the caller's checkpoint transaction.
+    /// Apply inside the caller's checkpoint transaction. The error includes the backend or
+    /// mapping cause, because the worker stores it in `flow_checkpoints.last_error` as the
+    /// only record of why a subscription failed.
     pub async fn apply(&self, conn: &mut PgConnection, event: &LogEvent) -> Result<(), BoxError> {
+        self.publish(conn, event)
+            .await
+            .map_err(Unavailable::with_cause)
+    }
+
+    async fn publish(&self, conn: &mut PgConnection, event: &LogEvent) -> Result<(), BoxError> {
         match self.translator.translate(conn, event).await? {
             Translation::Facts(facts) => self.stage(conn, &facts).await?,
             Translation::Invalid(reason) => {
@@ -275,7 +288,7 @@ impl<
                     .store
                     .record(conn, Violation::mapped(M::SUBSCRIPTION, event, reason))
                     .await
-                    .map_err(|_| "violation record failed")?
+                    .map_err(|error| Unavailable::new("violation record failed", error))?
                 {
                     tracing::error!(
                         subscription = M::SUBSCRIPTION,

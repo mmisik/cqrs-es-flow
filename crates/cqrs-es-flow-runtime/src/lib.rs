@@ -494,7 +494,7 @@ mod tests {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .push(name.to_owned());
                 }
-                Event::Decision(_, _) | Event::TransientFailure(_, _) => {}
+                _ => {}
             }
         }
     }

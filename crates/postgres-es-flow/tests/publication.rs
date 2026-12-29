@@ -703,3 +703,61 @@ async fn ordered_repair_rejects_repeatable_read_and_pins_default_isolation(
         .await?;
     Ok(())
 }
+
+/// The live path stores its error in `flow_checkpoints.last_error`, so it names the cause.
+/// Repair answers an operator and returns the safe reason only.
+#[sqlx::test(migrations = false)]
+async fn live_failures_name_their_cause_and_repair_hides_it(pool: PgPool) -> Result<(), BoxError> {
+    struct Broken;
+    impl Mapping for Broken {
+        type Connection = PgConnection;
+        type Public = ();
+        const SUBSCRIPTION: &'static str = "pair";
+        fn filter(&self) -> Filter {
+            Filter::all()
+        }
+        fn public(&self, _: &str, _: &str) -> Option<()> {
+            Some(())
+        }
+        async fn map(&self, _: (), _: &LogEvent, _: &mut PgConnection) -> Result<Mapped, MapError> {
+            Err(MapError::Failed("permission denied for table stock".into()))
+        }
+    }
+    let p = setup(&pool).await;
+    let first = event(&pool, 1).await;
+    let mut conn = pool.acquire().await?;
+    p.store
+        .record(&mut conn, Violation::mapped("pair", &first, "invalid"))
+        .await?;
+    let id = p.store.list(true, 1).await?[0].id;
+    let broken = Publication {
+        store: PgMessaging(pool.clone()),
+        translator: Translator {
+            mapping: Broken,
+            facts: p.translator.facts,
+        },
+    };
+    let live = broken.apply(&mut conn, &first).await.unwrap_err();
+    assert_eq!(
+        live.to_string(),
+        "translation unavailable: permission denied for table stock"
+    );
+    let repair = broken
+        .resolve(&mut conn, id, Resolution::Repaired, "retry")
+        .await
+        .unwrap_err();
+    assert_eq!(repair.to_string(), "translation unavailable");
+
+    // A missing outbox table fails while staging.
+    let working = setup(&pool).await;
+    sqlx::query("ALTER TABLE flow_integration_outbox RENAME TO hidden")
+        .execute(&pool)
+        .await?;
+    let staged = working.apply(&mut conn, &first).await.unwrap_err();
+    let text = staged.to_string();
+    assert!(
+        text.starts_with("fact stage storage failed: ") && text.contains("flow_integration_outbox"),
+        "{text}"
+    );
+    Ok(())
+}

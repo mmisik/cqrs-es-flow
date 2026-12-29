@@ -283,6 +283,32 @@ impl FactRegistry for Facts {
         Ok(envelope)
     }
 }
+/// A publication step that could not run. `Display` shows the safe reason only, for operator
+/// output. The cause may carry backend text and is available through
+/// [`source`](std::error::Error::source).
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub struct Unavailable {
+    reason: &'static str,
+    source: BoxError,
+}
+impl Unavailable {
+    /// Pair a safe reason with its cause.
+    pub fn new(reason: &'static str, source: impl Into<BoxError>) -> Self {
+        Self {
+            reason,
+            source: source.into(),
+        }
+    }
+    /// Append the cause of an [`Unavailable`] error, for a sink that may hold backend text
+    /// such as the subscription's stored failure. Other errors are returned unchanged.
+    pub fn with_cause(error: BoxError) -> BoxError {
+        match error.downcast::<Self>() {
+            Ok(this) => format!("{}: {}", this.reason, this.source).into(),
+            Err(other) => other,
+        }
+    }
+}
 /// One deterministic translation, shared by live subscriptions and repair.
 pub enum Translation {
     /// No public output.
@@ -302,7 +328,7 @@ pub struct Translator<M, R> {
     pub facts: R,
 }
 impl<M: Mapping, R: FactRegistry> Translator<M, R> {
-    /// Inspect names before decoding. Do not expose application error details.
+    /// Inspect names before decoding. Application errors arrive as [`Unavailable`].
     pub async fn translate(
         &self,
         conn: &mut M::Connection,
@@ -337,7 +363,9 @@ impl<M: Mapping, R: FactRegistry> Translator<M, R> {
         match mapped {
             Ok(translation) => Ok(translation),
             Err(MapError::Malformed(code)) => Ok(Translation::Invalid(code)),
-            Err(MapError::Failed(_)) => Err("translation unavailable".into()),
+            Err(MapError::Failed(cause)) => {
+                Err(Unavailable::new("translation unavailable", cause).into())
+            }
         }
     }
     /// Resolve a locked row to a complete publication plan. Caller owns commit.

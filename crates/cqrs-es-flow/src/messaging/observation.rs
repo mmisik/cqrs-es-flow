@@ -6,7 +6,17 @@ use std::{
     time::Duration,
 };
 
-/// Payload-free observation.
+/// Why a command delivery ended without a decision.
+pub enum Failure<'a> {
+    /// The handler, codec or store panicked. The panic hook has the message.
+    Panicked,
+    /// The store, publisher or admission returned an error. Its text comes from the
+    /// application or the backend, so treat it as potentially sensitive before logging it.
+    Error(&'a super::BoxError),
+}
+
+/// Payload-free observation. Error values are passed by reference for diagnosis and may
+/// carry backend text. [`Metrics`] never records them.
 pub enum Event<'a> {
     /// Current gauge sample, including explicit zeroes.
     Gauge(&'a Gauge, f64),
@@ -14,6 +24,20 @@ pub enum Event<'a> {
     Decision(&'static str, super::recoverable::Action),
     /// Transient command failure, labelled by registered route and safe code only.
     TransientFailure(&'static str, &'static str),
+    /// A delivery panicked or returned an error and is retried, labelled by route. Bare
+    /// handlers report their own errors, so only their panics arrive here.
+    DeliveryFailed(&'a str, Failure<'a>),
+    /// A lease renewal returned an error or timed out. A lost lease is not a failure: the
+    /// delivery may still wait for its key or may already be finalized.
+    RenewFailed(&'a str),
+    /// A broker progress acknowledgement failed or timed out.
+    ProgressFailed(&'a str),
+    /// A dead letter was archived, labelled by route and safe code.
+    Archived(&'a str, &'static str),
+    /// The configured archive refused a dead letter. The delivery stays queued.
+    ArchiveFailed(&'a str, &'static str, &'a super::BoxError),
+    /// The final ack, NAK or term could not be sent, so the broker will redeliver.
+    SettleFailed(&'a str, &'a super::BoxError),
     /// Confirmed relay work.
     Published,
     /// One failed broker publish call, even if recording its retry subsequently fails.
@@ -96,6 +120,34 @@ impl Observe for Metrics {
             }
             Event::TransientFailure(route, code) => {
                 metrics::counter!("flow_command_transient_total", "route" => route, "code" => code)
+                    .increment(1);
+            }
+            Event::DeliveryFailed(route, failure) => {
+                let reason = match failure {
+                    Failure::Panicked => "panic",
+                    Failure::Error(_) => "error",
+                };
+                metrics::counter!("flow_delivery_failures_total", "route" => route.to_owned(), "reason" => reason)
+                    .increment(1);
+            }
+            Event::RenewFailed(route) => {
+                metrics::counter!("flow_lease_renewal_failures_total", "route" => route.to_owned())
+                    .increment(1);
+            }
+            Event::ProgressFailed(route) => {
+                metrics::counter!("flow_progress_failures_total", "route" => route.to_owned())
+                    .increment(1);
+            }
+            Event::Archived(route, code) => {
+                metrics::counter!("flow_dead_letters_archived_total", "route" => route.to_owned(), "code" => code)
+                    .increment(1);
+            }
+            Event::ArchiveFailed(route, code, _) => {
+                metrics::counter!("flow_dead_letter_failures_total", "route" => route.to_owned(), "code" => code)
+                    .increment(1);
+            }
+            Event::SettleFailed(route, _) => {
+                metrics::counter!("flow_settle_failures_total", "route" => route.to_owned())
                     .increment(1);
             }
             Event::Published => metrics::counter!("flow_published_total").increment(1),

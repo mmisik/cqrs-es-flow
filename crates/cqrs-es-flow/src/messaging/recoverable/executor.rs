@@ -216,6 +216,14 @@ impl<
             return Err("invalid registration or owner".into());
         }
         let policy = self.policy;
+        // A standby must not judge a delivery: archiving it would take the message away from
+        // the active service, which may understand a newer schema.
+        if !self.admission.writable().await {
+            return Ok(Handled {
+                message_id: None,
+                action: Action::Retry(policy.standby),
+            });
+        }
         let invalid = if input.deliveries >= policy.malformed {
             Action::Invalid
         } else {
@@ -241,9 +249,6 @@ impl<
         let Ok(bytes) = self.protocol.command_bytes(&message) else {
             return Ok(handled(invalid));
         };
-        if !self.admission.writable().await {
-            return Ok(handled(Action::Retry(policy.standby)));
-        }
         let retry = Action::Retry(policy.defer);
         let run = async {
             let business_key = match self.handler.business_key(&message).await {
@@ -258,7 +263,7 @@ impl<
             if business_key.trim().is_empty() || business_key.contains('\0') {
                 return Ok(invalid);
             }
-            // Admission and business-key lookups can outlive a role change.
+            // The business-key lookup can outlive a role change.
             if !self.admission.writable().await {
                 return Ok(Action::Retry(policy.standby));
             }
